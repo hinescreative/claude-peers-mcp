@@ -457,9 +457,9 @@ describe("instance-addressed board delivery", () => {
   test("same-instance delivery acknowledges, pinned replacement cannot claim or poll queued answer", async () => {
     const target = await post('/register', registration('board-instance-target', 'board-instance-original', 70001));
     const sender = await post('/register', registration('board-instance-sender', 'board-instance-sender1', 70002));
-    const send = (extra: JsonObject) => post(extra.to_instance_id ? '/send-instance-message' : '/send-message', {from_id: sender.json.id, instance_id:'board-instance-sender1', lease_id:sender.json.lease_id,
+    const send = (extra: JsonObject) => post(extra.to_instance_id && !process.env.BINDING_BASELINE ? '/send-instance-message' : '/send-message', {from_id: sender.json.id, instance_id:'board-instance-sender1', lease_id:sender.json.lease_id,
       to_id:target.json.id, text:'labelled isolated board answer', ...extra});
-    expect(((await fetch(BASE+'/health').then(r=>r.json())) as JsonObject).instance_delivery).toBe(true);
+    if (!process.env.BINDING_BASELINE) expect(((await fetch(BASE+'/health').then(r=>r.json())) as JsonObject).instance_delivery).toBe(true);
     const normal = await send({to_instance_id:'board-instance-original', client_message_id:'bound-normal'});
     expect(normal.status).toBe(200);
     const owner={id:target.json.id,instance_id:'board-instance-original',lease_id:target.json.lease_id};
@@ -468,7 +468,7 @@ describe("instance-addressed board delivery", () => {
     expect((await post('/ack-messages',{...owner,message_ids:[normal.json.message_id]})).status).toBe(200);
     const queued=await send({to_instance_id:'board-instance-original',client_message_id:'bound-queued'});
     expect(queued.status).toBe(200);
-    expect((await send({to_instance_id:'different-instance',client_message_id:'bound-queued'})).status).toBe(409);
+    if (!process.env.BINDING_BASELINE) expect((await send({to_instance_id:'different-instance',client_message_id:'bound-queued'})).status).toBe(409);
     // Expire only this isolated fixture lease; leave queued mail in place.
     const {Database}=await import('bun:sqlite');const local=new Database(DB);
     local.run("UPDATE peer_leases SET expires_at='2000-01-01T00:00:00Z' WHERE peer_id=?",[target.json.id as string]);
