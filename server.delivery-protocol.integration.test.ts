@@ -2,7 +2,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import { createServer } from "node:net";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
 
 setDefaultTimeout(5_000);
 
@@ -154,6 +154,7 @@ class ClientHarness {
         CLAUDE_PEERS_DOORBELL_DIR: this.doorbellDir,
         // Never inherit the host session's inbox socket: the spawned server
         // would deliver test fixtures into the developer's live session.
+        CLAUDE_CODE_SESSION_ID: "",
         CLAUDE_CODE_MESSAGING_SOCKET: "",
         CLAUDE_CODE_MESSAGING_TOKEN: "",
         CLAUDE_PEERS_RESPONSE_DELAY_MS: "0",
@@ -974,4 +975,25 @@ describe("server.ts payload v2 delivery client", () => {
     expect((registration.instance_id as string).length).toBeGreaterThan(0);
     expect(harness.requestsFor("/claim-messages").length).toBe(0);
   });
+});
+
+
+test("actual server publishes its own registered instance for the native session, then revokes it", async () => {
+  const home=mkdtempSync(`${import.meta.dir}/.binding-native-test-`);
+  const sid='4c155022-7b21-4e60-9a10-0a1550000023';
+  const directory=`${home}/.claude-peers/bindings/${sid}`;
+  let harness: ClientHarness | undefined;
+  try {
+    harness=await startClient(path => path==='/register' ? {json:{id:'receipt-owner',role:'owner',lease_id:'receipt-lease',lease_expires_at:new Date(Date.now()+30000).toISOString()}} : undefined,
+      {HOME:home,CLAUDE_CODE_SESSION_ID:sid});
+    await harness.waitForRequest('/register');
+    await waitUntil(()=>existsSync(directory) && readdirSync(directory).some(f=>f.endsWith('.json')),'server receipt');
+    const files=readdirSync(directory).filter(f=>f.endsWith('.json'));expect(files.length).toBe(1);
+    const receipt=JSON.parse(readFileSync(`${directory}/${files[0]}`,'utf8'));
+    expect(receipt.session_id).toBe(sid);
+    expect(receipt.peer_instance).toBe(harness.requestsFor('/register')[0]!.body.instance_id);
+    expect(receipt.peer_id).toBe('receipt-owner');
+    await harness.stop();
+    expect(readdirSync(directory).filter(f=>f.endsWith('.json'))).toEqual([]);
+  } finally {await harness?.stop();rmSync(home,{recursive:true,force:true});}
 });
