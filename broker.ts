@@ -253,7 +253,7 @@ try {
 
 // Additive migration keeps existing mail readable. Do not hide migration failures.
 const messageColumns = new Set((db.query("PRAGMA table_info(messages)").all() as { name: string }[]).map(row => row.name));
-for (const [name, definition] of Object.entries({ kind: "TEXT NOT NULL DEFAULT 'request'", reply_to_id: "INTEGER", client_message_id: "TEXT" })) {
+for (const [name, definition] of Object.entries({ kind: "TEXT NOT NULL DEFAULT 'request'", reply_to_id: "INTEGER", client_message_id: "TEXT", to_instance_id: "TEXT" })) {
   if (!messageColumns.has(name)) db.run(`ALTER TABLE messages ADD COLUMN ${name} ${definition}`);
 }
 db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_id ON messages(from_id, client_message_id) WHERE client_message_id IS NOT NULL");
@@ -426,10 +426,10 @@ const selectPeersByMachine = db.prepare(`
 `);
 
 const insertMessage = db.prepare(`
-  INSERT INTO messages (from_id, to_id, text, sent_at, delivered, kind, reply_to_id, client_message_id)
-  VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+  INSERT INTO messages (from_id, to_id, text, sent_at, delivered, kind, reply_to_id, client_message_id, to_instance_id)
+  VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
 `);
-const selectMessageByClientId = db.prepare("SELECT id, to_id, text, kind, reply_to_id FROM messages WHERE from_id = ? AND client_message_id = ?");
+const selectMessageByClientId = db.prepare("SELECT id, to_id, text, kind, reply_to_id, to_instance_id FROM messages WHERE from_id = ? AND client_message_id = ?");
 const selectPeerId = db.prepare("SELECT id FROM peers WHERE id = ?");
 const selectSeenId = db.prepare("SELECT id FROM peer_ids_seen WHERE id = ?");
 const insertSeenId = db.prepare("INSERT OR IGNORE INTO peer_ids_seen (id, first_seen) VALUES (?, ?)");
@@ -462,7 +462,7 @@ const selectMessageById = db.prepare("SELECT id, from_id, to_id, kind FROM messa
 
 const selectUndelivered = db.prepare(`
   SELECT id, from_id, to_id, text, sent_at, delivered, kind, reply_to_id
-  FROM messages WHERE to_id = ? AND delivered = 0 ORDER BY sent_at ASC, id ASC
+  FROM messages WHERE to_id = ? AND to_instance_id IS NULL AND delivered = 0 ORDER BY sent_at ASC, id ASC
 `);
 
 const markDelivered = db.prepare(`
@@ -475,6 +475,7 @@ const selectClaimableMessages = db.prepare(`
   SELECT id, from_id, to_id, text, sent_at, delivered, kind, reply_to_id
   FROM messages
   WHERE to_id = ?
+    AND (to_instance_id IS NULL OR to_instance_id = ?)
     AND delivered = 0
     AND (claim_expires_at IS NULL OR claim_expires_at <= ?)
   ORDER BY sent_at ASC, id ASC
@@ -679,8 +680,7 @@ function decodeRings(raw: unknown): number[] | null {
 function decodePeer(
   row: Peer & { instance_id?: unknown; rings?: unknown },
 ): Peer {
-  const { instance_id: _instanceId, ...publicPeer } = row;
-  return { ...publicPeer, rings: decodeRings(row.rings) };
+  return { ...row, instance_delivery: true, rings: decodeRings(row.rings) };
 }
 
 // --- Request handlers ---
@@ -1093,13 +1093,15 @@ const sendMessage = db.transaction((input: SendMessageRequest) => {
   if ((kind === "reply" && (!Number.isSafeInteger(replyTo) || Number(replyTo) < 1)) || (kind !== "reply" && replyTo !== null)) throw new HttpError(400, "reply requires a positive reply_to_id; other kinds cannot set it");
   const clientId = body.client_message_id ?? null;
   if (clientId !== null && (typeof clientId !== "string" || !clientId.trim() || clientId.length > 128)) throw new HttpError(400, "invalid client_message_id");
+  const targetInstance = body.to_instance_id ?? null;
+  if (targetInstance !== null && !normalizeInstanceId(targetInstance)) throw new HttpError(400, "invalid recipient instance");
   requireLeaseOwner(body.from_id, body);
   let duplicate = false;
   let existingId: number | undefined;
   if (clientId !== null) {
-    const existing = selectMessageByClientId.get(body.from_id, clientId) as { id: number; to_id: string; text: string; kind: string; reply_to_id: number | null } | null;
+    const existing = selectMessageByClientId.get(body.from_id, clientId) as { id: number; to_id: string; text: string; kind: string; reply_to_id: number | null; to_instance_id: string | null } | null;
     if (existing) {
-      if (existing.to_id !== body.to_id || existing.text !== body.text || existing.kind !== kind || existing.reply_to_id !== replyTo) throw new HttpError(409, "client_message_id already used for a different message");
+      if (existing.to_id !== body.to_id || existing.text !== body.text || existing.kind !== kind || existing.reply_to_id !== replyTo || existing.to_instance_id !== targetInstance) throw new HttpError(409, "client_message_id already used for a different message");
       duplicate = true;
       existingId = existing.id;
     }
@@ -1119,9 +1121,15 @@ const sendMessage = db.transaction((input: SendMessageRequest) => {
     | { id: string; last_seen: string; runtime: string | null }
     | null;
 
+  if (targetInstance !== null) {
+    const targetLease = getPeerLease(body.to_id);
+    if (!after || !targetLease || targetLease.instance_id !== targetInstance || Date.parse(targetLease.expires_at) <= Date.now()) {
+      throw new HttpError(409, "recipient instance is no longer the active owner");
+    }
+  }
   const message_id = duplicate
     ? existingId!
-    : Number(insertMessage.run(body.from_id, body.to_id, body.text, new Date().toISOString(), kind, replyTo, clientId).lastInsertRowid);
+    : Number(insertMessage.run(body.from_id, body.to_id, body.text, new Date().toISOString(), kind, replyTo, clientId, targetInstance).lastInsertRowid);
   const known = /^[a-zA-Z0-9_-]{3,64}$/.test(body.to_id);
   const live = Boolean(after && !peerIsStale(after) && after.runtime !== "poll");
   const wake = !known ? "no-route" : live ? undefined : process.env.LEAD_WAKE_URL ? undefined : "unconfigured";
@@ -1215,8 +1223,8 @@ function handlePollMessages(body: PollMessagesRequest): PollMessagesResponse {
 }
 
 const claimMessages = db.transaction(
-  (id: string, leaseId: string, now: string, claimExpiresAt: string): Message[] => {
-    const candidates = selectClaimableMessages.all(id, now) as Message[];
+  (id: string, leaseId: string, instanceId: string, now: string, claimExpiresAt: string): Message[] => {
+    const candidates = selectClaimableMessages.all(id, instanceId, now) as Message[];
     const claimed: Message[] = [];
     const fingerprint = leaseFingerprint(leaseId);
     for (const message of candidates) {
@@ -1237,6 +1245,7 @@ function handleClaimMessages(body: ClaimMessagesRequest): ClaimMessagesResponse 
   const messages = claimMessages(
     body.id,
     lease.lease_id,
+    lease.instance_id,
     now.toISOString(),
     new Date(now.getTime() + VISIBILITY_TIMEOUT_MS).toISOString(),
   );
@@ -1290,7 +1299,7 @@ Bun.serve({
     if (req.method !== "POST") {
       if (path === "/health") {
         // Health check doesn't require auth
-        return Response.json({ status: "ok", peers: (selectAllPeers.all() as Peer[]).length });
+        return Response.json({ status: "ok", instance_delivery: true, peers: (selectAllPeers.all() as Peer[]).length });
       }
       return new Response("claude-peers broker (federated)", { status: 200 });
     }
@@ -1321,6 +1330,9 @@ Bun.serve({
           return Response.json(handleSetState(body as SetStateRequest));
         case "/list-peers":
           return Response.json(handleListPeers(body as ListPeersRequest));
+        case "/send-instance-message":
+          if (!normalizeInstanceId((body as SendMessageRequest).to_instance_id)) throw new HttpError(400, "recipient instance required");
+          return Response.json(await handleSendMessage(body as SendMessageRequest));
         case "/send-message":
           return Response.json(await handleSendMessage(body as SendMessageRequest));
         case "/poll-messages":

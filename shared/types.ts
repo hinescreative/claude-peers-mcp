@@ -2,6 +2,8 @@
 export type PeerId = string;
 
 export interface Peer {
+  instance_id?: string | null;
+  instance_delivery?: boolean;
   id: PeerId;
   nickname: string;
   context_window: number | null;
@@ -25,6 +27,7 @@ export interface Peer {
 }
 
 export interface Message {
+  to_instance_id?: string | null;
   id: number;
   from_id: PeerId;
   to_id: PeerId;
@@ -117,6 +120,7 @@ export interface ListPeersRequest {
 }
 
 export interface SendMessageRequest extends LeaseCredentials {
+  to_instance_id?: string;
   from_id: PeerId;
   to_id: PeerId;
   text: string;

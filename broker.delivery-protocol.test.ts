@@ -80,7 +80,7 @@ beforeAll(async () => {
     }
   }
 
-  broker = Bun.spawn(["bun", "broker.ts"], {
+  broker = Bun.spawn(["bun", process.env.BINDING_BROKER || "broker.ts"], {
     cwd: import.meta.dir,
     env: {
       ...process.env,
@@ -155,7 +155,8 @@ describe("payload v2 runtime ownership", () => {
 
     const visibleOwner = await listPeer("lease-owner-test");
     expect(visibleOwner?.pid).toBe(51001);
-    expect(visibleOwner?.instance_id).toBeUndefined();
+    expect(visibleOwner?.instance_id).toBe("instance-first");
+    expect(visibleOwner?.instance_delivery).toBe(true);
 
     for (const leaseId of [undefined, "wrong-owner-lease"]) {
       const stolenRenewal = await post("/register", {
@@ -448,5 +449,44 @@ describe("legacy delivery compatibility", () => {
     const secondPoll = await post("/poll-messages", { id: "legacy-poll-receiver" });
     expect(secondPoll.status).toBe(200);
     expect(secondPoll.json.messages).toEqual([]);
+  });
+});
+
+
+describe("instance-addressed board delivery", () => {
+  test("same-instance delivery acknowledges, pinned replacement cannot claim or poll queued answer", async () => {
+    const target = await post('/register', registration('board-instance-target', 'board-instance-original', 70001));
+    const sender = await post('/register', registration('board-instance-sender', 'board-instance-sender1', 70002));
+    const send = (extra: JsonObject) => post(extra.to_instance_id && !process.env.BINDING_BASELINE ? '/send-instance-message' : '/send-message', {from_id: sender.json.id, instance_id:'board-instance-sender1', lease_id:sender.json.lease_id,
+      to_id:target.json.id, text:'labelled isolated board answer', ...extra});
+    if (!process.env.BINDING_BASELINE) expect(((await fetch(BASE+'/health').then(r=>r.json())) as JsonObject).instance_delivery).toBe(true);
+    const normal = await send({to_instance_id:'board-instance-original', client_message_id:'bound-normal'});
+    expect(normal.status).toBe(200);
+    const owner={id:target.json.id,instance_id:'board-instance-original',lease_id:target.json.lease_id};
+    const claimed=await post('/claim-messages',owner);
+    expect((claimed.json.messages as JsonObject[]).some(m=>m.id===normal.json.message_id)).toBe(true);
+    expect((await post('/ack-messages',{...owner,message_ids:[normal.json.message_id]})).status).toBe(200);
+    const queued=await send({to_instance_id:'board-instance-original',client_message_id:'bound-queued'});
+    expect(queued.status).toBe(200);
+    if (!process.env.BINDING_BASELINE) expect((await send({to_instance_id:'different-instance',client_message_id:'bound-queued'})).status).toBe(409);
+    // Expire only this isolated fixture lease; leave queued mail in place.
+    const {Database}=await import('bun:sqlite');const local=new Database(DB);
+    local.run("UPDATE peer_leases SET expires_at='2000-01-01T00:00:00Z' WHERE peer_id=?",[target.json.id as string]);
+    const replacement=await post('/register', registration('board-instance-target','board-instance-replacement',70003));
+    expect(replacement.json.id).toBe(target.json.id);
+    const next={id:replacement.json.id,instance_id:'board-instance-replacement',lease_id:replacement.json.lease_id};
+    const wrong=await post('/claim-messages',next);
+    expect(wrong.status).toBe(200);
+    expect((wrong.json.messages as JsonObject[]).some(m=>m.id===queued.json.message_id)).toBe(false);
+    expect((await send({to_instance_id:'board-instance-original'})).status).toBe(409);
+    // Legacy mail remains compatible even on the replacement process.
+    const legacy=await send({});expect(legacy.status).toBe(200);
+    const nextMail=await post('/claim-messages',next);
+    expect((nextMail.json.messages as JsonObject[]).some(m=>m.id===legacy.json.message_id)).toBe(true);
+    local.run('DELETE FROM peer_leases WHERE peer_id=?',[target.json.id as string]);
+    const polled=await post('/poll-messages',{id:target.json.id});
+    expect(polled.status).toBe(200);
+    expect((polled.json.messages as JsonObject[]).some(m=>m.id===queued.json.message_id)).toBe(false);
+    local.close();
   });
 });

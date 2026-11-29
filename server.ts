@@ -44,6 +44,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { formatSendResult, messageToolProperties, sendPeerMessage } from "./shared/message-contract.ts";
 import { resolvePin } from "./shared/pins.ts";
+import { boardBindingReceipt } from "./shared/board-binding.ts";
 
 // --- Configuration ---
 
@@ -1160,6 +1161,7 @@ async function pollAndPushMessages(): Promise<void> {
 // SIGINT/SIGTERM handlers can all reach it. Best-effort unregisters the active
 // owner (or a legacy peer) before exiting cleanly. Standbys never unregister.
 async function cleanupAndExit(): Promise<void> {
+  publishBoardBinding(null);
   if (shuttingDown) return;
   shuttingDown = true;
   if (myId && canMutateBroker()) {
@@ -1197,11 +1199,17 @@ function registrationPayload(summary: string) {
   };
 }
 
+function publishBoardBinding(peer: string | null): void {
+  try { boardBindingReceipt(process.env.CLAUDE_CODE_SESSION_ID, PROCESS_INSTANCE_ID, peer); }
+  catch { log("Board binding receipt unavailable; session remains unbound"); }
+}
+
 function applyRegistration(registration: RegisterResponse): void {
   myId = registration.id;
   myLeaseExpiresAt = registration.lease_expires_at ?? null;
 
   if (registration.role === "standby") {
+    publishBoardBinding(null);
     myRole = "standby";
     myLeaseId = null;
     return;
@@ -1213,11 +1221,13 @@ function applyRegistration(registration: RegisterResponse): void {
     }
     myRole = "owner";
     myLeaseId = registration.lease_id;
+    publishBoardBinding(myId);
     return;
   }
 
   // Older brokers return only { id }. Keep their poll/heartbeat/unregister
   // behavior until the broker side has been upgraded.
+  publishBoardBinding(null);
   myRole = "legacy";
   myLeaseId = null;
   myLeaseExpiresAt = null;
