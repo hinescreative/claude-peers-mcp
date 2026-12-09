@@ -2,9 +2,8 @@
 /**
  * codex-peers MCP server
  *
- * Lets Codex participate in the existing claude-peers broker.
- * This intentionally does not use Claude's channel notifications; Codex checks
- * messages through tools and replies with send_message.
+ * Lets Codex participate in the claude-peers broker using payload v2 leases,
+ * non-blocking MCP startup, cross-platform parent death checks, and claim/ack delivery.
  *
  * Usage:
  *   codex mcp add codex-peers -- /path/to/bun /path/to/claude-peers-mcp/codex-server.ts
@@ -12,75 +11,18 @@
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-} from "@modelcontextprotocol/sdk/types.js";
-import type {
-  Peer,
-  PeerId,
-  PollMessagesResponse,
-  RegisterResponse,
-} from "./shared/types.ts";
-import { fileURLToPath } from "node:url";
-import { formatSendResult, messageToolProperties, sendPeerMessage } from "./shared/message-contract.ts";
-
-type ClaudePeersEnv = {
-  CLAUDE_PEERS_BROKER_URL?: string;
-  CLAUDE_PEERS_TOKEN?: string;
-  CLAUDE_PEERS_MACHINE?: string;
-};
-
-async function loadClaudePeersEnv(): Promise<ClaudePeersEnv> {
-  const paths = [
-    `${process.env.HOME}/.mcp.json`,
-    `${process.env.HOME}/.claude.json`,
-  ];
-
-  for (const path of paths) {
-    try {
-      const file = Bun.file(path);
-      if (!file.exists()) continue;
-      const parsed = JSON.parse(await file.text());
-      const mcpServers = parsed.mcpServers ?? parsed.mcp_servers ?? {};
-      const claudePeers = mcpServers["claude-peers"];
-      const env = claudePeers?.env;
-      if (env && typeof env === "object") {
-        return env as ClaudePeersEnv;
-      }
-    } catch {
-      // Ignore malformed or unavailable config files.
-    }
-  }
-
-  return {};
-}
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { hostname } from "node:os";
+import { getGitRoot, getTty, loadClaudePeersEnv, parseOptionalInt } from "./shared/core.ts";
+import { buildPeerTools, createPeerRuntime, handlePeerTool } from "./shared/peer-server.ts";
 
 const INHERITED_ENV = await loadClaudePeersEnv();
 const BROKER_PORT = parseInt(process.env.CLAUDE_PEERS_PORT ?? "7899", 10);
 const BROKER_URL =
-  process.env.CLAUDE_PEERS_BROKER_URL ??
-  INHERITED_ENV.CLAUDE_PEERS_BROKER_URL ??
-  `http://127.0.0.1:${BROKER_PORT}`;
+  process.env.CLAUDE_PEERS_BROKER_URL ?? INHERITED_ENV.CLAUDE_PEERS_BROKER_URL ?? `http://127.0.0.1:${BROKER_PORT}`;
 const AUTH_TOKEN = process.env.CLAUDE_PEERS_TOKEN ?? INHERITED_ENV.CLAUDE_PEERS_TOKEN ?? "";
-const MACHINE_NAME = process.env.CLAUDE_PEERS_MACHINE ?? INHERITED_ENV.CLAUDE_PEERS_MACHINE ?? require("os").hostname();
+const MACHINE_NAME = process.env.CLAUDE_PEERS_MACHINE ?? INHERITED_ENV.CLAUDE_PEERS_MACHINE ?? hostname();
 const CODEX_PEER_NAME = process.env.CODEX_PEER_NAME ?? "codex";
-let myNickname = process.env.CODEX_PEER_NICKNAME ?? CODEX_PEER_NAME;
-let myContextWindow = parseOptionalInt(process.env.CODEX_PEER_CONTEXT_WINDOW ?? process.env.CLAUDE_PEERS_CONTEXT_WINDOW);
-let myContextUsed = parseOptionalInt(process.env.CODEX_PEER_CONTEXT_USED ?? process.env.CLAUDE_PEERS_CONTEXT_USED);
-let myContextNote = process.env.CODEX_PEER_CONTEXT_NOTE ?? process.env.CLAUDE_PEERS_CONTEXT_NOTE ?? "";
-const HEARTBEAT_INTERVAL_MS = 15_000;
-const BROKER_SCRIPT = fileURLToPath(new URL("./broker.ts", import.meta.url));
-
-const isLocalBroker = BROKER_URL.includes("127.0.0.1") || BROKER_URL.includes("localhost");
-
-let myId: PeerId | null = null;
-let myCwd = process.cwd();
-let myGitRoot: string | null = null;
-let myTty: string | null = null;
-let mySummary =
-  process.env.CODEX_PEER_SUMMARY ??
-  "Codex peer: pragmatic coding/review agent reachable through the claude-peers broker.";
 
 function stableIdPart(value: string): string {
   let hash = 2166136261;
@@ -91,551 +33,77 @@ function stableIdPart(value: string): string {
   return (hash >>> 0).toString(36);
 }
 
-function parseOptionalInt(value: unknown): number | null {
-  if (value === null || value === undefined || value === "") return null;
-  const num = typeof value === "number" ? value : Number(value);
-  return Number.isInteger(num) && num >= 0 ? num : null;
-}
-
-function formatContext(peer: Pick<Peer, "context_window" | "context_used" | "context_note">): string {
-  const note = peer.context_note ? ` (${peer.context_note})` : "";
-  if (peer.context_window && peer.context_used !== null && peer.context_used !== undefined) {
-    return `${peer.context_used}/${peer.context_window} tokens${note}`;
-  }
-  if (peer.context_window) {
-    return `${peer.context_window} token window${note}`;
-  }
-  return peer.context_note || "unknown";
-}
-
-function log(msg: string) {
-  console.error(`[codex-peers] ${msg}`);
-}
-
-function authHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (AUTH_TOKEN) {
-    headers.Authorization = `Bearer ${AUTH_TOKEN}`;
-  }
-  return headers;
-}
-
-const START_PARENT_PID = process.ppid;
-
-function parentProcessChanged(): boolean {
-  if (!START_PARENT_PID || START_PARENT_PID === 1) return false;
-  try {
-    const proc = Bun.spawnSync(["ps", "-o", "ppid=", "-p", String(process.pid)]);
-    const currentParent = Number(new TextDecoder().decode(proc.stdout).trim());
-    return Number.isInteger(currentParent) && currentParent !== START_PARENT_PID;
-  } catch {
-    return false;
-  }
-}
-
-async function brokerFetch<T>(path: string, body: unknown, timeoutMs = 5000): Promise<T> {
-  const res = await fetch(`${BROKER_URL}${path}`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Broker error (${path}): ${res.status} ${err}`);
-  }
-  return res.json() as Promise<T>;
-}
-
-async function isBrokerAlive(): Promise<boolean> {
-  try {
-    const res = await fetch(`${BROKER_URL}/health`, { signal: AbortSignal.timeout(3000) });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-async function ensureBroker(): Promise<void> {
-  if (await isBrokerAlive()) {
-    log("Broker already running");
-    return;
-  }
-
-  if (!isLocalBroker) {
-    throw new Error(`Remote broker at ${BROKER_URL} is not reachable.`);
-  }
-
-  log("Starting local broker daemon...");
-  const proc = Bun.spawn([process.execPath, BROKER_SCRIPT], {
-    stdio: ["ignore", "ignore", "inherit"],
-  });
-  proc.unref();
-
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 200));
-    if (await isBrokerAlive()) {
-      log("Broker started");
-      return;
-    }
-  }
-  throw new Error("Failed to start broker daemon after 6 seconds");
-}
-
-async function getGitRoot(cwd: string): Promise<string | null> {
-  try {
-    const proc = Bun.spawn(["git", "rev-parse", "--show-toplevel"], {
-      cwd,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    const text = await new Response(proc.stdout).text();
-    const code = await proc.exited;
-    return code === 0 ? text.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-function getTty(): string | null {
-  try {
-    const proc = Bun.spawnSync(["ps", "-o", "tty=", "-p", String(process.ppid)]);
-    const tty = new TextDecoder().decode(proc.stdout).trim();
-    return tty && tty !== "?" && tty !== "??" ? tty : null;
-  } catch {
-    return null;
-  }
-}
-
-async function peerContext() {
-  await ensureRegistered();
-  return {
-    id: myId,
-    name: CODEX_PEER_NAME,
-    nickname: myNickname,
-    context_window: myContextWindow,
-    context_used: myContextUsed,
-    context_note: myContextNote,
-    machine: MACHINE_NAME,
-    pid: process.pid,
-    tty: myTty,
-    cwd: myCwd,
-    git_root: myGitRoot,
-    broker_url: BROKER_URL,
-    summary: mySummary,
-  };
-}
-
-async function registerPeer(): Promise<void> {
-  const stableId = process.env.CODEX_PEER_ID ?? `codex-${MACHINE_NAME}-${CODEX_PEER_NAME}-${stableIdPart(myCwd)}`;
-  const reg = await brokerFetch<RegisterResponse>("/register", {
-    requested_id: stableId,
-    nickname: myNickname,
-    context_window: myContextWindow,
-    context_used: myContextUsed,
-    context_note: myContextNote,
-    tier: (process.env.CLAUDE_PEERS_TIER as "production" | "staging" | "infrastructure" | undefined) ?? "production",
-    payload_version: 1,
-    pid: process.pid,
-    cwd: myCwd,
-    git_root: myGitRoot,
-    tty: myTty,
-    machine: MACHINE_NAME,
-    summary: mySummary,
-    runtime: "poll",
-  });
-  myId = reg.id;
-  log(`Registered as peer ${myId}`);
-}
-
-async function brokerHasPeer(id: PeerId): Promise<boolean> {
-  const peers = await brokerFetch<Peer[]>("/list-peers", {
-    scope: "fleet",
-    cwd: myCwd,
-    git_root: myGitRoot,
-    machine: MACHINE_NAME,
-  });
-  return peers.some((p) => p.id === id);
-}
-
-async function ensureRegistered(): Promise<void> {
-  if (!myId) {
-    await registerPeer();
-    return;
-  }
-
-  try {
-    if (await brokerHasPeer(myId)) return;
-  } catch {
-    throw new Error("Unable to verify Codex peer registration with broker.");
-  }
-
-  log(`Peer ${myId} is no longer registered with broker; re-registering`);
-  await registerPeer();
-}
+const rt = createPeerRuntime({
+  logPrefix: "codex-peers",
+  brokerUrl: BROKER_URL,
+  authToken: AUTH_TOKEN,
+  machineName: MACHINE_NAME,
+  nickname: process.env.CODEX_PEER_NICKNAME ?? CODEX_PEER_NAME,
+  summary:
+    process.env.CODEX_PEER_SUMMARY ??
+    "Codex peer: pragmatic coding/review agent reachable through the claude-peers broker.",
+  contextWindow: parseOptionalInt(process.env.CODEX_PEER_CONTEXT_WINDOW ?? process.env.CLAUDE_PEERS_CONTEXT_WINDOW),
+  contextUsed: parseOptionalInt(process.env.CODEX_PEER_CONTEXT_USED ?? process.env.CLAUDE_PEERS_CONTEXT_USED),
+  contextNote: process.env.CODEX_PEER_CONTEXT_NOTE ?? process.env.CLAUDE_PEERS_CONTEXT_NOTE ?? "",
+  runtime: () => "poll",
+  unregisterOnExit: false,
+});
 
 const mcp = new Server(
-  { name: "codex-peers", version: "0.1.0" },
+  { name: "codex-peers", version: "0.5.0" },
   {
     capabilities: { tools: {} },
     instructions: `You are connected to the claude-peers network as a Codex peer.
 
-Use peer_status to see your own stable ID, list_peers to discover Claude peers, check_messages to read incoming peer messages, send_message to reply, set_nickname to label yourself, set_context to publish context-window metadata, and set_summary to keep your fleet status useful.
+Use peer_status to see your own stable ID, list_peers to discover peers, check_messages to read incoming peer messages, ack_message to confirm receipt, send_message to reply (by ID or unique @nickname), broadcast to message a scope, subscribe_channel/publish_channel/list_channels for topic pub/sub, blackboard_set/get/list/delete for shared fleet KV & atomic locks, wait_for_reply to await an answer, get_thread to read conversation history, set_nickname to label yourself, set_context to publish context-window metadata, set_state to publish blocked status, message_status to inspect delivery/replies, and set_summary to keep your fleet status useful.
 
 Codex does not receive Claude channel push notifications. You must explicitly call check_messages when you want to poll the peer inbox.`,
-  }
+  },
 );
 
-const TOOLS = [
-  {
-    name: "peer_status",
-    description: "Show this Codex peer's registration, broker, machine, cwd, and summary.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {},
-    },
-  },
-  {
-    name: "list_peers",
-    description: "List Claude/Codex peers registered with the claude-peers broker.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        scope: {
-          type: "string" as const,
-          enum: ["fleet", "machine", "directory", "repo"],
-          description:
-            'Peer discovery scope. "fleet" = all machines, "machine" = this machine, "directory" = this cwd, "repo" = this git root.',
-        },
-        include_self: {
-          type: "boolean" as const,
-          description: "Include this Codex peer in the result.",
-        },
-      },
-      required: ["scope"],
-    },
-  },
-  {
-    name: "send_message",
-    description: "Send a message to any peer by peer ID.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        ...messageToolProperties,
-        to_id: {
-          type: "string" as const,
-          description: "Target peer ID from list_peers.",
-        },
-        message: {
-          type: "string" as const,
-          description: "Message text to send.",
-        },
-      },
-      required: ["to_id", "message"],
-    },
-  },
-  {
-    name: "check_messages",
-    description: "Poll this Codex peer's inbox for new messages.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {},
-    },
-  },
-  {
-    name: "set_nickname",
-    description: "Set this Codex peer's visible nickname.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        nickname: {
-          type: "string" as const,
-          description: "Short human-readable name visible beside this peer ID.",
-        },
-      },
-      required: ["nickname"],
-    },
-  },
-  {
-    name: "set_context",
-    description: "Set this Codex peer's visible context-window metadata.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        context_window: {
-          type: "number" as const,
-          description: "Maximum context window in tokens, if known.",
-        },
-        context_used: {
-          type: "number" as const,
-          description: "Approximate used context tokens, if known.",
-        },
-        context_note: {
-          type: "string" as const,
-          description: "Short note such as model alias, 1M context, or unknown.",
-        },
-      },
-    },
-  },
-  {
-    name: "set_summary",
-    description: "Set this Codex peer's visible fleet summary.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        summary: {
-          type: "string" as const,
-          description: "A concise 1-2 sentence summary visible to other peers.",
-        },
-      },
-      required: ["summary"],
-    },
-  },
-];
-
-mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: TOOLS,
-}));
-
-mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
-  const { name, arguments: args } = req.params;
-
-  switch (name) {
-    case "peer_status": {
-      return {
-        content: [{ type: "text" as const, text: JSON.stringify(await peerContext(), null, 2) }],
-      };
-    }
-
-    case "list_peers": {
-      await ensureRegistered();
-      const { scope, include_self } = args as {
-        scope: "fleet" | "machine" | "directory" | "repo";
-        include_self?: boolean;
-      };
-      const peers = await brokerFetch<Peer[]>("/list-peers", {
-        scope,
-        cwd: myCwd,
-        git_root: myGitRoot,
-        machine: MACHINE_NAME,
-        exclude_id: include_self ? undefined : myId,
-      });
-
-      if (peers.length === 0) {
-        return {
-          content: [{ type: "text" as const, text: `No peers found (scope: ${scope}).` }],
-        };
-      }
-
-      const lines = peers.map((p) => {
-        const parts = [
-          `ID: ${p.id}`,
-          `Name: ${p.nickname || "(none)"}`,
-          `Context: ${formatContext(p)}`,
-          `Machine: ${p.machine}`,
-          `PID: ${p.pid}`,
-          `CWD: ${p.cwd}`,
-        ];
-        if (p.git_root) parts.push(`Repo: ${p.git_root}`);
-        if (p.tty) parts.push(`TTY: ${p.tty}`);
-        if (p.summary) parts.push(`Summary: ${p.summary}`);
-        parts.push(`Last seen: ${p.last_seen}`);
-        return parts.join("\n  ");
-      });
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Found ${peers.length} peer(s) (scope: ${scope}):\n\n${lines.join("\n\n")}`,
-          },
-        ],
-      };
-    }
-
-    case "send_message": {
-      await ensureRegistered();
-      const { to_id, message } = args as { to_id: string; message: string };
-      if (!myId) {
-        return {
-          content: [{ type: "text" as const, text: "Not registered with broker yet." }],
-          isError: true,
-        };
-      }
-
-      const result = await sendPeerMessage((route, payload) => brokerFetch(route, payload, route === "/send-message" ? 10_000 : 5000), {
-        from_id: myId,
-        to_id,
-        text: message,
-      }, args as Record<string, unknown>);
-
-      if (!result.ok) {
-        return {
-          content: [{ type: "text" as const, text: `Failed to send: ${result.error}` }],
-          isError: true,
-        };
-      }
-
-      const formatted = formatSendResult(to_id, result);
-      return {
-        content: [{ type: "text" as const, text: formatted.text }],
-        isError: formatted.isError,
-      };
-    }
-
-    case "set_nickname": {
-      const { nickname } = args as { nickname: string };
-      myNickname = nickname.trim().slice(0, 64);
-      await ensureRegistered();
-      if (!myId) {
-        return {
-          content: [{ type: "text" as const, text: "Not registered with broker yet." }],
-          isError: true,
-        };
-      }
-
-      await brokerFetch("/set-nickname", { id: myId, nickname: myNickname });
-      return {
-        content: [{ type: "text" as const, text: `Nickname updated: "${myNickname}"` }],
-      };
-    }
-
-    case "set_context": {
-      const input = args as {
-        context_window?: number | null;
-        context_used?: number | null;
-        context_note?: string;
-      };
-      myContextWindow = parseOptionalInt(input.context_window);
-      myContextUsed = parseOptionalInt(input.context_used);
-      myContextNote = (input.context_note ?? "").trim().slice(0, 120);
-      await ensureRegistered();
-      if (!myId) {
-        return {
-          content: [{ type: "text" as const, text: "Not registered with broker yet." }],
-          isError: true,
-        };
-      }
-
-      await brokerFetch("/set-context", {
-        id: myId,
-        context_window: myContextWindow,
-        context_used: myContextUsed,
-        context_note: myContextNote,
-      });
-      return {
-        content: [{ type: "text" as const, text: `Context updated: ${formatContext({ context_window: myContextWindow, context_used: myContextUsed, context_note: myContextNote })}` }],
-      };
-    }
-
-    case "check_messages": {
-      await ensureRegistered();
-      if (!myId) {
-        return {
-          content: [{ type: "text" as const, text: "Not registered with broker yet." }],
-          isError: true,
-        };
-      }
-
-      const result = await brokerFetch<PollMessagesResponse>("/poll-messages", { id: myId });
-      if (result.messages.length === 0) {
-        return {
-          content: [{ type: "text" as const, text: "No new messages." }],
-        };
-      }
-
-      const allPeers = await brokerFetch<Peer[]>("/list-peers", {
-        scope: "fleet",
-        cwd: myCwd,
-        git_root: myGitRoot,
-        machine: MACHINE_NAME,
-      });
-      const byId = new Map(allPeers.map((p) => [p.id, p]));
-      const lines = result.messages.map((m) => {
-        const sender = byId.get(m.from_id);
-        const label = sender
-          ? `${m.from_id}${sender.nickname ? ` (${sender.nickname})` : ""} [${sender.machine}] ${sender.summary || sender.cwd}`
-          : m.from_id;
-        return `Message ID ${m.id}, kind=${m.kind ?? "legacy"}${m.reply_to_id ? `, reply_to_id=${m.reply_to_id}` : ""}. From ${label} (${m.sent_at}):\n${m.text}`;
-      });
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `${result.messages.length} new message(s):\n\n${lines.join("\n\n---\n\n")}`,
-          },
-        ],
-      };
-    }
-
-    case "set_summary": {
-      const { summary } = args as { summary: string };
-      mySummary = summary;
-      await ensureRegistered();
-      if (!myId) {
-        return {
-          content: [{ type: "text" as const, text: "Not registered with broker yet." }],
-          isError: true,
-        };
-      }
-
-      await brokerFetch("/set-summary", { id: myId, summary });
-      return {
-        content: [{ type: "text" as const, text: `Summary updated: "${summary}"` }],
-      };
-    }
-
-    default:
-      throw new Error(`Unknown tool: ${name}`);
-  }
+const TOOLS = buildPeerTools({
+  peerKind: "Codex",
+  checkDescription: "Claim or poll this Codex peer's inbox for new messages.",
+  ackDescription: "Acknowledge application-level receipt of message IDs returned by check_messages.",
 });
 
+mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+mcp.setRequestHandler(CallToolRequestSchema, async (req) =>
+  handlePeerTool(req.params.name, req.params.arguments as Record<string, unknown> | undefined, rt, {
+    extraStatusFields: () => ({ name: CODEX_PEER_NAME }),
+  }),
+);
+
+async function bringUpBroker(): Promise<void> {
+  await rt.registerUntilActive();
+  if (rt.state.shuttingDown) return;
+  void rt.heartbeatLoop();
+}
+
 async function main() {
-  await ensureBroker();
+  rt.state.cwd = process.cwd();
+  rt.state.gitRoot = await getGitRoot(rt.state.cwd);
+  rt.state.tty = getTty();
+  rt.state.requestedId =
+    process.env.CODEX_PEER_ID ?? `codex-${MACHINE_NAME}-${CODEX_PEER_NAME}-${stableIdPart(rt.state.cwd)}`;
 
-  myCwd = process.cwd();
-  myGitRoot = await getGitRoot(myCwd);
-  myTty = getTty();
-
-  await registerPeer();
-  log(`Machine: ${MACHINE_NAME}`);
-  log(`Broker: ${BROKER_URL}`);
-  log(`CWD: ${myCwd}`);
-  log(`Git root: ${myGitRoot ?? "(none)"}`);
+  rt.log(`Machine: ${MACHINE_NAME}`);
+  rt.log(`Broker: ${rt.state.brokerUrl}`);
+  rt.log(`CWD: ${rt.state.cwd}`);
+  rt.log(`Git root: ${rt.state.gitRoot ?? "(none)"}`);
 
   await mcp.connect(new StdioServerTransport());
-  log("MCP connected");
+  rt.log("MCP connected");
+  rt.installShutdownHooks(mcp);
 
-  const heartbeatTimer = setInterval(async () => {
-    try {
-      if (parentProcessChanged()) {
-        log(`Parent process changed from ${START_PARENT_PID}; exiting orphaned MCP server`);
-        process.exit(0);
-      }
-      await ensureRegistered();
-      if (!myId) return;
-      await brokerFetch("/heartbeat", { id: myId });
-    } catch {
-      // Best effort; do not crash Codex's MCP server on transient broker loss.
-    }
-  }, HEARTBEAT_INTERVAL_MS);
-
-  const cleanup = async () => {
-    clearInterval(heartbeatTimer);
-    // Keep the stable Codex peer row in the broker so Claude peers can reply
-    // between short-lived MCP process restarts. The next Codex process reuses
-    // the same ID and polls any queued messages.
-    process.exit(0);
-  };
-
-  process.on("SIGINT", cleanup);
-  process.on("SIGTERM", cleanup);
+  bringUpBroker().catch((e) => {
+    rt.log(`Broker bring-up crashed (non-fatal): ${e instanceof Error ? e.message : String(e)}`);
+  });
 }
 
 if (import.meta.main) {
   main().catch((e) => {
-    log(`Fatal: ${e instanceof Error ? e.message : String(e)}`);
+    rt.log(`Fatal: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(1);
   });
 }

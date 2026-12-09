@@ -1,106 +1,338 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Tailnet</title>
-    <link rel="stylesheet" href="/style.css" />
-  </head>
-  <body>
-    <header class="topbar">
-      <div>
-        <h1>Tailnet</h1>
-        <p id="meta">Loading…</p>
-      </div>
-      <div class="actions">
-        <span id="counts" class="counts"></span>
-        <div class="view-toggle" role="tablist">
-          <button id="view-map" type="button" class="on">Map</button>
-          <button id="view-list" type="button">List</button>
-        </div>
-        <button id="refresh" type="button">Refresh</button>
-      </div>
-    </header>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PEERS // Mission Control</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="grid-bg" aria-hidden="true"></div>
 
-    <main>
-      <section id="map" class="map"></section>
+  <header class="topbar">
+    <div class="brand">
+      <span class="beacon" id="brand-beacon" aria-hidden="true"></span>
+      <div class="brand-text">
+        <span class="brand-title">PEERS <span class="brand-slash">//</span> MISSION CONTROL</span>
+        <span class="brand-sub" id="broker-meta">connecting...</span>
+      </div>
+    </div>
 
-      <section id="list" class="list-layout hidden">
-        <div class="panel">
-          <div class="panel-head">
-            <h2>Peers</h2>
-            <span id="count">0</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>ID</th>
-                  <th>Machine</th>
-                  <th>TTY</th>
-                  <th>PID</th>
-                  <th>Context</th>
-                  <th>Last seen</th>
-                </tr>
-              </thead>
-              <tbody id="peers"></tbody>
-            </table>
+    <nav class="tabs" role="tablist" aria-label="Mission Control Views">
+      <button class="tab active" data-view="topology" role="tab" aria-selected="true">
+        <span class="kbd">1</span> Topology
+      </button>
+      <button class="tab" data-view="comms" role="tab" aria-selected="false">
+        <span class="kbd">2</span> Comms &amp; Threads
+      </button>
+      <button class="tab" data-view="mesh" role="tab" aria-selected="false">
+        <span class="kbd">3</span> Channels &amp; Blackboard
+      </button>
+      <button class="tab" data-view="ops" role="tab" aria-selected="false">
+        <span class="kbd">4</span> Ops &amp; Telemetry
+      </button>
+    </nav>
+
+    <div class="topbar-actions">
+      <span class="conn-pill" id="conn-pill" title="Real-time event transport">CONNECTING</span>
+      <button class="btn-ghost" id="btn-cmdk" title="Command Palette (Ctrl+K or /)">
+        <span>Search</span><span class="kbd">Ctrl+K</span>
+      </button>
+      <button class="btn-ghost btn-icon" id="btn-sound" title="Toggle subtle audio pings" aria-pressed="false">SFX: OFF</button>
+      <button class="btn-ghost btn-icon" id="btn-refresh" title="Refresh fleet now (R)">↻</button>
+    </div>
+  </header>
+
+  <section class="ribbon" id="ribbon" aria-label="Fleet telemetry">
+    <div class="stat-tile"><span class="stat-label">Peers</span><span class="stat-value" id="stat-peers">0</span></div>
+    <div class="stat-tile"><span class="stat-label">Active</span><span class="stat-value accent-lime" id="stat-active">0</span></div>
+    <div class="stat-tile" id="tile-blocked"><span class="stat-label">Blocked</span><span class="stat-value" id="stat-blocked">0</span></div>
+    <div class="stat-tile"><span class="stat-label">Msgs Sent</span><span class="stat-value accent-cyan" id="stat-sent">—</span></div>
+    <div class="stat-tile"><span class="stat-label">Unread</span><span class="stat-value" id="stat-unread">—</span></div>
+    <div class="stat-tile" id="tile-dlq"><span class="stat-label">DLQ</span><span class="stat-value" id="stat-dlq">—</span></div>
+    <div class="stat-tile"><span class="stat-label">Channels</span><span class="stat-value accent-cyan" id="stat-channels">—</span></div>
+    <div class="stat-tile"><span class="stat-label">KV / Locks</span><span class="stat-value accent-lime" id="stat-kv">—</span></div>
+  </section>
+
+  <main class="workspace">
+    <!-- VIEW 1: TOPOLOGY -->
+    <section class="view active" id="view-topology" data-view="topology">
+      <div class="toolbar">
+        <div class="pill-group" id="topo-filters">
+          <button class="filter-pill active" data-filter="all">All</button>
+          <button class="filter-pill" data-filter="active">Active</button>
+          <button class="filter-pill" data-filter="blocked">Blocked <span class="pill-badge" id="blocked-filter-count">0</span></button>
+          <button class="filter-pill" data-filter="hosted">Hosted</button>
+          <button class="filter-pill" data-filter="idle">Idle</button>
+        </div>
+        <div class="toolbar-right">
+          <input id="topo-search" class="input-compact" type="search" placeholder="Filter peers, machines, repos..." autocomplete="off" />
+          <span class="hint-text" id="topo-updated">Updated —</span>
+        </div>
+      </div>
+
+      <div class="constellation-stage" id="constellation-stage">
+        <svg class="traffic-svg" id="traffic-svg" aria-hidden="true"></svg>
+
+        <div class="broker-core" id="broker-core-node">
+          <div class="broker-core-ring"></div>
+          <div class="broker-core-inner">
+            <div class="broker-core-kicker">BROKER CORE</div>
+            <div class="broker-core-title" id="core-version">v—</div>
+            <div class="broker-core-sub" id="core-detail">connecting</div>
           </div>
         </div>
-        <aside class="panel detail">
-          <div class="panel-head">
-            <h2 id="detail-title">Select a peer</h2>
-            <span id="selected-id"></span>
+
+        <div class="machine-grid" id="machine-grid"></div>
+      </div>
+
+      <section class="panel ticker-panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span class="dot-live"></span>
+            <span>Live Fleet Event Stream</span>
+            <span class="muted-tag" id="ticker-mode">SSE</span>
           </div>
-          <dl id="peer-meta" class="peer-meta"></dl>
-          <label>
-            Nickname
-            <div class="row">
-              <input id="nickname" />
-              <button id="save-nickname" type="button">Save</button>
-            </div>
-          </label>
-          <label>
-            Summary
-            <textarea id="summary" rows="4"></textarea>
-            <button id="save-summary" type="button">Save summary</button>
-          </label>
-          <div class="context-grid">
-            <label>
-              Window
-              <input id="context-window" inputmode="numeric" />
-            </label>
-            <label>
-              Used
-              <input id="context-used" inputmode="numeric" />
-            </label>
-          </div>
-          <label>
-            Context note
-            <input id="context-note" />
-            <button id="save-context" type="button">Save context</button>
-          </label>
-          <label>
-            Message
-            <textarea id="message" rows="4"></textarea>
-            <button id="send-message" type="button">Send</button>
-          </label>
-          <pre id="status"></pre>
-        </aside>
+          <button class="btn-tiny" id="btn-clear-ticker">Clear</button>
+        </div>
+        <div class="ticker-list" id="ticker-list"></div>
       </section>
-    </main>
+    </section>
 
-    <dialog id="drawer">
-      <div class="drawer-head">
-        <h2 id="drawer-title">Peer</h2>
-        <button id="drawer-close" type="button">Close</button>
+    <!-- VIEW 2: COMMS & THREADS -->
+    <section class="view" id="view-comms" data-view="comms">
+      <div class="split-2">
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">Recent Fleet Traffic</div>
+            <div class="panel-controls">
+              <input id="comms-search" class="input-compact" type="search" placeholder="Search sender, channel, text..." autocomplete="off" />
+              <label class="check-inline"><input type="checkbox" id="comms-unread-only" /> Unread</label>
+            </div>
+          </div>
+          <div class="scroll-list" id="comms-list"></div>
+        </section>
+
+        <section class="panel thread-panel">
+          <div class="panel-header">
+            <div class="panel-title" id="thread-header-title">Thread Inspector</div>
+            <span class="muted-tag" id="thread-header-meta">Select a message</span>
+          </div>
+          <div class="thread-body" id="thread-body">
+            <div class="empty-state">Select any message on the left to inspect its full causal thread and reply inline.</div>
+          </div>
+          <form class="thread-reply-form hidden" id="thread-reply-form">
+            <input id="thread-reply-input" class="input-full" type="text" placeholder="Reply into this thread..." autocomplete="off" />
+            <button type="submit" class="btn-primary">Reply</button>
+          </form>
+        </section>
       </div>
-      <p id="drawer-id" class="mono"></p>
-      <p id="drawer-summary" class="summary"></p>
-      <dl id="drawer-meta" class="peer-meta"></dl>
-    </dialog>
+    </section>
 
-    <script src="/app.js" type="module"></script>
-  </body>
+    <!-- VIEW 3: CHANNELS & BLACKBOARD -->
+    <section class="view" id="view-mesh" data-view="mesh">
+      <div class="split-2">
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">Topic Pub/Sub Channels</div>
+            <span class="muted-tag" id="channels-status">v0.5</span>
+          </div>
+          <form class="inline-form" id="channel-publish-form">
+            <input id="pub-channel" class="input-compact" type="text" placeholder="#channel (e.g. deploy)" required autocomplete="off" />
+            <input id="pub-text" class="input-full" type="text" placeholder="Publish message to channel subscribers..." required autocomplete="off" />
+            <button type="submit" class="btn-primary">Publish</button>
+          </form>
+          <div class="scroll-list" id="channels-list"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">Fleet Blackboard (KV &amp; Distributed Locks)</div>
+            <div class="panel-controls">
+              <input id="kv-prefix-filter" class="input-compact" type="search" placeholder="Prefix filter (e.g. lock:)" autocomplete="off" />
+            </div>
+          </div>
+          <form class="kv-form" id="kv-set-form">
+            <input id="kv-key" class="input-compact" type="text" placeholder="key (e.g. lock:deploy)" required autocomplete="off" />
+            <input id="kv-val" class="input-full" type="text" placeholder="value / JSON / holder" required autocomplete="off" />
+            <input id="kv-ttl" class="input-num" type="number" min="1" max="2592000" placeholder="TTL (s)" title="Optional TTL in seconds" />
+            <label class="check-inline" title="Fail with 409 if key already exists"><input type="checkbox" id="kv-if-absent" /> Lock</label>
+            <button type="submit" class="btn-primary">Set</button>
+          </form>
+          <div class="scroll-list" id="kv-list"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- VIEW 4: OPS & TELEMETRY -->
+    <section class="view" id="view-ops" data-view="ops">
+      <div class="spark-grid">
+        <section class="panel spark-card">
+          <div class="spark-head">
+            <span class="stat-label">Throughput (Msgs / Poll)</span>
+            <span class="spark-val accent-lime" id="spark-msgs-val">0</span>
+          </div>
+          <div class="spark-canvas" id="spark-msgs"></div>
+        </section>
+        <section class="panel spark-card">
+          <div class="spark-head">
+            <span class="stat-label">Active Peers</span>
+            <span class="spark-val accent-cyan" id="spark-peers-val">0</span>
+          </div>
+          <div class="spark-canvas" id="spark-peers"></div>
+        </section>
+        <section class="panel spark-card">
+          <div class="spark-head">
+            <span class="stat-label">Unread Queue Depth</span>
+            <span class="spark-val" id="spark-unread-val">0</span>
+          </div>
+          <div class="spark-canvas" id="spark-unread"></div>
+        </section>
+        <section class="panel spark-card">
+          <div class="spark-head">
+            <span class="stat-label">Broker Internals</span>
+            <span class="spark-val accent-lime" id="spark-uptime-val">—</span>
+          </div>
+          <div class="internals-grid" id="broker-internals"></div>
+        </section>
+      </div>
+
+      <div class="split-2">
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">Fleet Broadcast Console</div>
+            <span class="muted-tag">Fan-out</span>
+          </div>
+          <form class="stack-form" id="broadcast-form">
+            <div class="form-row">
+              <label class="field">
+                <span>Scope</span>
+                <select id="bc-scope" class="input-compact">
+                  <option value="fleet">fleet (all machines)</option>
+                  <option value="machine">machine</option>
+                  <option value="repo">repo</option>
+                  <option value="directory">directory</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Runtime (optional)</span>
+                <input id="bc-runtime" class="input-compact" type="text" placeholder="claude / codex / hosted" autocomplete="off" />
+              </label>
+              <label class="check-inline align-end">
+                <input type="checkbox" id="bc-active-only" checked /> Active only
+              </label>
+            </div>
+            <textarea id="bc-text" class="textarea" rows="4" placeholder="Broadcast announcement to matching peers..." required></textarea>
+            <div class="form-actions">
+              <span class="hint-text" id="bc-result"></span>
+              <button type="submit" class="btn-primary">Send Broadcast</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">Dead-Letter Queue (DLQ)</div>
+            <button class="btn-tiny btn-danger-outline" id="btn-dlq-replay-all">Replay All</button>
+          </div>
+          <div class="scroll-list" id="dlq-list"></div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <!-- SLIDE-OUT PEER INSPECTOR DRAWER -->
+  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+  <aside class="inspector hidden" id="inspector" aria-label="Peer Inspector">
+    <div class="inspector-header">
+      <div class="inspector-title-wrap">
+        <span class="fresh-dot" id="insp-dot"></span>
+        <div>
+          <h2 id="insp-name">Peer</h2>
+          <div class="inspector-sub" id="insp-sub">—</div>
+        </div>
+      </div>
+      <button class="btn-ghost btn-icon" id="insp-close" aria-label="Close inspector">✕</button>
+    </div>
+
+    <div class="inspector-body">
+      <div class="blocked-banner hidden" id="insp-blocked-banner"></div>
+
+      <section class="insp-section">
+        <div class="insp-kicker">Context Window Burn</div>
+        <div class="burn-meter">
+          <div class="burn-track"><div class="burn-fill" id="insp-burn-fill"></div></div>
+          <div class="burn-meta">
+            <span id="insp-burn-label">—</span>
+            <span id="insp-burn-pct">—</span>
+          </div>
+        </div>
+        <div class="hint-text" id="insp-burn-note"></div>
+      </section>
+
+      <section class="insp-section">
+        <div class="insp-kicker">Metadata</div>
+        <dl class="meta-grid" id="insp-meta"></dl>
+      </section>
+
+      <section class="insp-section">
+        <div class="insp-kicker">Direct Message</div>
+        <form class="stack-form" id="insp-dm-form">
+          <textarea id="insp-dm-text" class="textarea" rows="3" placeholder="Send direct message (Ctrl+Enter)..." required></textarea>
+          <div class="form-actions">
+            <span class="hint-text" id="insp-dm-status"></span>
+            <button type="submit" class="btn-primary">Send DM</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="insp-section">
+        <div class="insp-kicker">Peer Controls</div>
+        <div class="control-stack">
+          <form class="inline-form" id="insp-blocked-form">
+            <input id="insp-blocked-input" class="input-full" type="text" placeholder="blocked_on reason..." />
+            <button type="submit" class="btn-tiny">Set</button>
+            <button type="button" class="btn-tiny" id="insp-blocked-clear">Clear</button>
+          </form>
+          <form class="inline-form" id="insp-nick-form">
+            <input id="insp-nick-input" class="input-full" type="text" placeholder="Nickname..." />
+            <button type="submit" class="btn-tiny">Rename</button>
+          </form>
+          <form class="inline-form" id="insp-summary-form">
+            <input id="insp-summary-input" class="input-full" type="text" placeholder="Summary..." />
+            <button type="submit" class="btn-tiny">Save</button>
+          </form>
+          <form class="ctx-form" id="insp-ctx-form">
+            <input id="insp-ctx-used" class="input-compact" type="number" min="0" placeholder="Used tokens" />
+            <input id="insp-ctx-win" class="input-compact" type="number" min="0" placeholder="Window size" />
+            <input id="insp-ctx-note" class="input-full" type="text" placeholder="Context note..." />
+            <button type="submit" class="btn-tiny">Update Ctx</button>
+          </form>
+        </div>
+      </section>
+
+      <section class="insp-section">
+        <div class="insp-kicker">Recent Traffic for Peer</div>
+        <div class="insp-messages" id="insp-messages"></div>
+      </section>
+    </div>
+  </aside>
+
+  <!-- GLOBAL COMMAND PALETTE -->
+  <div class="modal-backdrop hidden" id="cmdk-backdrop">
+    <div class="cmdk-modal" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="cmdk-input-wrap">
+        <span class="cmdk-prompt">&gt;_</span>
+        <input id="cmdk-input" class="cmdk-input" type="text" placeholder="Jump to peer, #channel, kv:key, or action..." autocomplete="off" />
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="cmdk-results" id="cmdk-results"></div>
+    </div>
+  </div>
+
+  <!-- TOAST STACK -->
+  <div class="toast-stack" id="toasts" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
 </html>

@@ -3,6 +3,10 @@ import { Database } from "bun:sqlite";
 
 import { createServer } from "node:net";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const ROOT_DIR = resolve(import.meta.dir);
 
 setDefaultTimeout(5_000);
 
@@ -100,7 +104,7 @@ class ClientHarness {
   readonly events: string[] = [];
   readonly broker: ReturnType<typeof Bun.serve>;
   readonly process: Bun.Subprocess<"pipe", "pipe", "pipe">;
-  private readonly doorbellDir = mkdtempSync(`${import.meta.dir}/.doorbell-test-`);
+  private readonly doorbellDir = mkdtempSync(join(tmpdir(), "claude-peers-doorbell-"));
 
   private rpcId = 10;
   private stopped = false;
@@ -139,10 +143,16 @@ class ClientHarness {
     });
 
     const command = spawnThroughParent
-      ? ["/bin/sh", "-c", "bun server.ts; exit $?"]
+      ? process.platform === "win32"
+        ? [
+            "bun",
+            "-e",
+            'const p = Bun.spawn(["bun", "server.ts"], { stdio: ["inherit", "inherit", "inherit"] }); process.exit(await p.exited);',
+          ]
+        : ["/bin/sh", "-c", "bun server.ts; exit $?"]
       : ["bun", ...(preload ? ["--preload", preload] : []), "server.ts"];
     this.process = Bun.spawn(command, {
-      cwd: import.meta.dir,
+      cwd: ROOT_DIR,
       env: providerKeysCleared({
         ...process.env,
         CLAUDE_PEERS_BROKER_URL: `http://127.0.0.1:${this.broker.port}`,
@@ -257,6 +267,24 @@ class ClientHarness {
     }
 
     if (this.process.exitCode === null) {
+      if (!this.spawnThroughParent) {
+        try {
+          this.process.stdin.end();
+        } catch {
+          // Ignore if stdin was already closed.
+        }
+        const graceful = await Promise.race([
+          this.process.exited.then(() => true),
+          Bun.sleep(600).then(() => false),
+        ]);
+        if (graceful) {
+          await Promise.all([this.stdoutPump, this.stderrPump]);
+          this.broker.stop(true);
+          rmSync(this.doorbellDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+          activeHarnesses.delete(this);
+          return this.stderrText;
+        }
+      }
       this.process.kill("SIGTERM");
       const exited = await Promise.race([
         this.process.exited.then(() => true),
@@ -270,7 +298,7 @@ class ClientHarness {
 
     await Promise.all([this.stdoutPump, this.stderrPump]);
     this.broker.stop(true);
-    rmSync(this.doorbellDir, { recursive: true, force: true });
+    rmSync(this.doorbellDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     activeHarnesses.delete(this);
     return this.stderrText;
   }
@@ -325,17 +353,17 @@ async function startClient(
 }
 
 async function startRealBrokerClient(pollIntervalMs = "60000") {
-  const dir = mkdtempSync(`${import.meta.dir}/.real-broker-test-`);
+  const dir = mkdtempSync(join(tmpdir(), "claude-peers-real-broker-"));
   const probe = Bun.serve({ port: 0, fetch: () => new Response("") });
   const base = `http://127.0.0.1:${probe.port}`;
   const port = probe.port;
   probe.stop(true);
   const broker = Bun.spawn(["bun", "broker.ts"], {
-    cwd: import.meta.dir,
+    cwd: ROOT_DIR,
     env: providerKeysCleared({
       ...process.env,
       CLAUDE_PEERS_PORT: String(port),
-      CLAUDE_PEERS_DB: `${dir}/broker.db`,
+      CLAUDE_PEERS_DB: join(dir, "broker.db"),
       CLAUDE_PEERS_TOKEN: "",
       CLAUDE_PEERS_TOKENS: "",
       CLAUDE_PEERS_TOKENS_FILE: "",
@@ -353,7 +381,7 @@ async function startRealBrokerClient(pollIntervalMs = "60000") {
     broker.kill();
     await broker.exited;
     db?.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   for (let attempt = 0; ; attempt++) {
     if (await fetch(`${base}/health`).then((r) => r.ok).catch(() => false)) break;
@@ -395,20 +423,20 @@ async function startRealBrokerClient(pollIntervalMs = "60000") {
 // Control the child process's reminder clock and response-delay timer without
 // changing production configuration or waiting five minutes in real time.
 class DeliveryClock {
-  readonly dir = mkdtempSync(`${import.meta.dir}/.delivery-clock-`);
-  readonly preload = `${this.dir}/preload.ts`;
+  readonly dir = mkdtempSync(join(tmpdir(), "claude-peers-clock-"));
+  readonly preload = join(this.dir, "preload.ts");
   now = 1_800_000_000_000;
 
   constructor() {
     this.advance(0);
     writeFileSync(this.preload, `
       import { readFileSync, writeFileSync } from "node:fs";
-      Date.now = () => Number(readFileSync(${JSON.stringify(`${this.dir}/now`)}, "utf8"));
+      Date.now = () => Number(readFileSync(${JSON.stringify(join(this.dir, "now"))}, "utf8"));
       const realSetTimeout = globalThis.setTimeout;
       globalThis.setTimeout = ((callback, ms, ...args) => {
         if (ms !== 200) return realSetTimeout(callback, ms, ...args);
         const deadline = Date.now() + ms;
-        writeFileSync(${JSON.stringify(`${this.dir}/delaying`)}, "pending");
+        writeFileSync(${JSON.stringify(join(this.dir, "delaying"))}, "pending");
         const tick = () => Date.now() >= deadline
           ? callback(...args) : realSetTimeout(tick, 5);
         return realSetTimeout(tick, 5);
@@ -418,15 +446,15 @@ class DeliveryClock {
 
   advance(ms: number) {
     this.now += ms;
-    writeFileSync(`${this.dir}/now`, String(this.now));
+    writeFileSync(join(this.dir, "now"), String(this.now));
   }
 
   async waitForDelay() {
-    await waitUntil(() => existsSync(`${this.dir}/delaying`), "pending response delay");
+    await waitUntil(() => existsSync(join(this.dir, "delaying")), "pending response delay");
   }
 
   close() {
-    rmSync(this.dir, { recursive: true, force: true });
+    rmSync(this.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }
 
@@ -613,8 +641,8 @@ describe("server.ts payload v2 delivery client", () => {
   for (const transport of ["channel", "inbox"] as const) {
     test(`${transport} reminds at five minutes, retains manual reads, and stays empty after ack`, async () => {
       const clock = new DeliveryClock();
-      const dir = mkdtempSync(`${import.meta.dir}/.inbox-test-`);
-      const socketPath = `${dir}/inbox.sock`;
+      const dir = mkdtempSync(join(tmpdir(), "claude-peers-inbox-"));
+      const socketPath = join(dir, "inbox.sock");
       const frames: string[] = [];
       const inbox = createServer(socket => {
         let data = "";
@@ -672,7 +700,7 @@ describe("server.ts payload v2 delivery client", () => {
       } finally {
         for (const harness of [...activeHarnesses]) await harness.stop();
         if (inbox.listening) await new Promise<void>(resolve => inbox.close(() => resolve()));
-        rmSync(dir, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         clock.close();
       }
     });

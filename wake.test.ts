@@ -52,8 +52,8 @@ test("the parent-death predicate notices a new parent and ignores pid 1", () => 
   expect(died(10, 11)).toBe(true);
   expect(died(10, 10)).toBe(false);
   expect(died(1, 50)).toBe(false);
-  const source = readFileSync(new URL("./codex-server.ts", import.meta.url), "utf8");
-  expect(source).toContain("return Number.isInteger(currentParent) && currentParent !== START_PARENT_PID;");
+  const source = readFileSync(new URL("./shared/core.ts", import.meta.url), "utf8");
+  expect(source).toContain("Number.isInteger(currentParentPid) && currentParentPid > 0 && currentParentPid !== startParentPid");
 });
 
 test("an explicit route may name the Assistant fork", () => {

@@ -7,13 +7,8 @@
  * registers a short-lived peer, sends a message, and can poll for replies.
  */
 
-export {};
-
-type ClaudePeersEnv = {
-  CLAUDE_PEERS_BROKER_URL?: string;
-  CLAUDE_PEERS_TOKEN?: string;
-  CLAUDE_PEERS_MACHINE?: string;
-};
+import { hostname } from "node:os";
+import { getGitRoot, loadClaudePeersEnv } from "./shared/core.ts";
 
 type Peer = {
   id: string;
@@ -36,27 +31,11 @@ type Message = {
   delivered: boolean;
 };
 
-async function loadClaudePeersEnv(): Promise<ClaudePeersEnv> {
-  const paths = [`${process.env.HOME}/.mcp.json`, `${process.env.HOME}/.claude.json`];
-  for (const path of paths) {
-    try {
-      const file = Bun.file(path);
-      if (!(await file.exists())) continue;
-      const parsed = JSON.parse(await file.text());
-      const env = (parsed.mcpServers ?? parsed.mcp_servers ?? {})["claude-peers"]?.env;
-      if (env && typeof env === "object") return env as ClaudePeersEnv;
-    } catch {
-      // Ignore malformed or missing config files.
-    }
-  }
-  return {};
-}
-
 const inherited = await loadClaudePeersEnv();
 const brokerUrl =
   process.env.CLAUDE_PEERS_BROKER_URL ?? inherited.CLAUDE_PEERS_BROKER_URL ?? "http://127.0.0.1:7899";
 const token = process.env.CLAUDE_PEERS_TOKEN ?? inherited.CLAUDE_PEERS_TOKEN ?? "";
-const machine = process.env.CLAUDE_PEERS_MACHINE ?? inherited.CLAUDE_PEERS_MACHINE ?? require("os").hostname();
+const machine = process.env.CLAUDE_PEERS_MACHINE ?? inherited.CLAUDE_PEERS_MACHINE ?? hostname();
 
 function headers(): Record<string, string> {
   const out: Record<string, string> = { "Content-Type": "application/json" };
@@ -75,20 +54,6 @@ async function brokerFetch<T>(path: string, body?: unknown): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-async function gitRoot(cwd: string): Promise<string | null> {
-  try {
-    const proc = Bun.spawn(["git", "rev-parse", "--show-toplevel"], {
-      cwd,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    const text = await new Response(proc.stdout).text();
-    return (await proc.exited) === 0 ? text.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
 async function register(summary: string): Promise<string> {
   const cwd = process.cwd();
   const requestedId = `codex-direct-${process.pid}-${Date.now().toString(36)}`;
@@ -99,7 +64,7 @@ async function register(summary: string): Promise<string> {
     payload_version: 1,
     pid: process.pid,
     cwd,
-    git_root: await gitRoot(cwd),
+    git_root: await getGitRoot(cwd),
     tty: null,
     machine,
     summary,
@@ -142,7 +107,7 @@ if (cmd === "status") {
   const peers = await brokerFetch<Peer[]>("/list-peers", {
     scope: "fleet",
     cwd: process.cwd(),
-    git_root: await gitRoot(process.cwd()),
+    git_root: await getGitRoot(process.cwd()),
     machine,
   });
   for (const p of peers) {
@@ -170,11 +135,14 @@ if (cmd === "status") {
 
   const id = fromId ?? (await register("codex-direct fallback: temporary Codex peer sending a message."));
   try {
-    const result = await brokerFetch<{ ok: boolean; error?: string; message_id?: number; wake?: string }>("/send-message", {
-      from_id: id,
-      to_id: toId,
-      text: message,
-    });
+    const result = await brokerFetch<{ ok: boolean; error?: string; message_id?: number; wake?: string }>(
+      "/send-message",
+      {
+        from_id: id,
+        to_id: toId,
+        text: message,
+      },
+    );
     if (!result.ok) throw new Error(result.error ?? "send failed");
     console.log(`sent from ${id} to ${toId}${result.wake ? `\nwake: ${result.wake}` : ""}`);
     if (result.wake === "no-route" || result.wake === "failed") process.exitCode = 1;
@@ -184,8 +152,8 @@ if (cmd === "status") {
 } else if (cmd === "ask") {
   const toId = args[0];
   const secondsFlag = args.indexOf("--seconds");
-  const seconds =
-    secondsFlag >= 0 && args[secondsFlag + 1] ? Number.parseInt(args[secondsFlag + 1], 10) : 120;
+  const secondsArg = secondsFlag >= 0 ? args[secondsFlag + 1] : undefined;
+  const seconds = secondsArg ? Number.parseInt(secondsArg, 10) : 120;
   const messageEnd = secondsFlag >= 0 ? secondsFlag : args.length;
   const message = args.slice(1, messageEnd).join(" ").trim();
   if (!toId || !message || !Number.isFinite(seconds)) usage();
@@ -203,21 +171,21 @@ if (cmd === "status") {
     if (sent.wake === "no-route" || sent.wake === "failed") {
       process.exitCode = 1;
     } else {
-    console.log(`polling ${seconds}s`);
+      console.log(`polling ${seconds}s`);
 
-    const deadline = Date.now() + seconds * 1000;
-    while (Date.now() < deadline) {
-      await heartbeat(id);
-      const result = await brokerFetch<{ messages: Message[] }>("/poll-messages", { id });
-      if (result.messages.length > 0) {
-        for (const msg of result.messages) {
-          console.log(`\nfrom ${msg.from_id} at ${msg.sent_at}:\n${msg.text}`);
+      const deadline = Date.now() + seconds * 1000;
+      while (Date.now() < deadline) {
+        await heartbeat(id);
+        const result = await brokerFetch<{ messages: Message[] }>("/poll-messages", { id });
+        if (result.messages.length > 0) {
+          for (const msg of result.messages) {
+            console.log(`\nfrom ${msg.from_id} at ${msg.sent_at}:\n${msg.text}`);
+          }
+          process.exitCode = 0;
+          break;
         }
-        process.exitCode = 0;
-        break;
+        await Bun.sleep(2000);
       }
-      await Bun.sleep(2000);
-    }
     }
   } finally {
     clearInterval(beat);

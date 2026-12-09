@@ -1,14 +1,20 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const ROOT_DIR = resolve(import.meta.dir);
 
 const probe = Bun.serve({ port: 0, fetch() { return new Response(""); } });
 const PORT = probe.port;
 probe.stop(true);
-const DB = `/tmp/claude-peers-pt-${process.pid}.db`;
+const DIR = mkdtempSync(join(tmpdir(), "claude-peers-pt-"));
+const DB = join(DIR, "broker.db");
 const BASE = `http://127.0.0.1:${PORT}`;
 
 let proc: ReturnType<typeof Bun.spawn> | null = null;
 
-async function post(path: string, body: Record<string, unknown>) {
+async function post(path: string, body: Record<string, unknown>): Promise<{ status: number; json: any }> {
   const res = await fetch(BASE + path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -48,7 +54,7 @@ beforeAll(async () => {
     // no prior db
   }
   proc = Bun.spawn(["bun", "broker.ts"], {
-    cwd: import.meta.dir,
+    cwd: ROOT_DIR,
     env: {
       ...process.env,
       CLAUDE_PEERS_PORT: String(PORT),
@@ -66,15 +72,10 @@ beforeAll(async () => {
   await waitHealth();
 });
 
-afterAll(() => {
+afterAll(async () => {
   proc?.kill();
-  for (const extra of ["", "-wal", "-shm"]) {
-    try {
-      Bun.file(DB + extra).delete();
-    } catch {
-      // ignore
-    }
-  }
+  if (proc) await proc.exited;
+  rmSync(DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 test("old register payload still works", async () => {

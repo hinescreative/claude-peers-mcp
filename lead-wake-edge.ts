@@ -2,25 +2,30 @@
 // Always-on peers edge. A Grok Bot or hosted edge sends here when a Mac lead
 // is off peers. This starts that lead's T3 thread with the message.
 import { Database } from "bun:sqlite";
-import { timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { dispatchToThread, readShell } from "./dispatch.mjs";
 import { loadRoutes, parseWakeText, planWake } from "./protocol.mjs";
+import { BodyError, checkBearerHeader, readLimitedJson, userHome } from "./shared/core.ts";
 
 export const PEER_ID = "lead-wake";
 const SUMMARY = "Wakes a sleeping Mac T3 lead. Send a message whose first line is `to: <peer-id>` and whose body is the text the lead should see. Or POST /wake.";
 const stamp = () => new Date().toLocaleString("en-US", { timeZone: "America/Chicago", hour12: true });
 const log = (line: string) => console.log(`[${stamp()}] [lead-wake] ${line}`);
 
-function authorized(header: string | null, token: string) {
-  const got = Buffer.from(header ?? "");
-  const expect = Buffer.from(`Bearer ${token}`);
-  return got.length === expect.length && timingSafeEqual(got, expect);
+export function isRetryableDispatchError(message: string): boolean {
+  if (message === "Mac T3 dispatch failed") return true;
+  if (/^HTTP (?:429|5\d{2})\b/.test(message)) return true;
+  if (/^(?:WebSocket |RPC .* timed out|RPC connection closed)/.test(message)) return true;
+  return false;
 }
 
 function loadAuth(path: string) {
-  const auth = JSON.parse(readFileSync(path, "utf8"));
+  const auth = JSON.parse(readFileSync(path, "utf8")) as {
+    baseUrl?: string;
+    token?: string;
+    environmentId?: string;
+  };
   if (!auth.baseUrl || !auth.token || !auth.environmentId) throw Error("Mac T3 credential file is incomplete");
   return { baseUrl: auth.baseUrl, token: auth.token, environmentId: auth.environmentId };
 }
@@ -50,7 +55,7 @@ class Seen {
 
 export async function start() {
   process.umask(0o077);
-  const state = process.env.LEAD_WAKE_STATE ?? join(process.env.HOME!, ".local/state/lead-wake");
+  const state = process.env.LEAD_WAKE_STATE ?? join(userHome(), ".local/state/lead-wake");
   mkdirSync(state, { recursive: true, mode: 0o700 });
   const seen = new Seen(join(state, "seen.sqlite"));
   const token = process.env.CLAUDE_PEERS_TOKEN;
@@ -81,48 +86,91 @@ export async function start() {
       pid: process.pid, cwd: process.cwd(), git_root: null, tty: null, machine: "theoldone",
       tier: "infrastructure", summary: SUMMARY, runtime: "hosted",
     });
-    if (registered.id !== PEER_ID || registered.role !== "owner" || !registered.lease_id) throw Error("broker did not grant the lead-wake lease");
+    if (registered.id !== PEER_ID || registered.role !== "owner" || !registered.lease_id) {
+      throw Error("broker did not grant the lead-wake lease");
+    }
     lease = registered.lease_id;
     seen.set("lease", lease!);
   }
 
-  async function wake(input: { to_id?: string; message?: string; from_id?: string; kind?: string; key?: string; message_id?: number | string; cwd?: string }) {
+  async function wake(input: {
+    to_id?: string;
+    message?: string;
+    from_id?: string;
+    kind?: string;
+    key?: string;
+    message_id?: number | string;
+    cwd?: string;
+  }) {
     if (input.key) {
       const prior = seen.recall(input.key);
       if (prior) return prior;
     }
     const brokerWake = input.message_id !== undefined && input.message_id !== null && input.message_id !== "";
-    let routes = {};
-    try { routes = loadRoutes(readFileSync(routesPath, "utf8")); }
-    catch (error: any) {
-      if (!brokerWake) return { ok: false, error: error.message?.startsWith("bad ") || error.message?.includes("routes") ? error.message : "routes file unavailable" };
+    let routes: Record<string, { threadId: string; title: string }> = {};
+    try {
+      routes = loadRoutes(readFileSync(routesPath, "utf8"));
+    } catch (error: any) {
+      if (!brokerWake) {
+        return {
+          ok: false as const,
+          error:
+            error.message?.startsWith("bad ") || error.message?.includes("routes")
+              ? String(error.message)
+              : "routes file unavailable",
+          retryable: false,
+        };
+      }
     }
-    let auth;
-    try { auth = loadAuth(authPath); }
-    catch { if (!brokerWake) return { ok: false, error: "Mac T3 credential unavailable" }; }
-    let threads;
+    let auth: ReturnType<typeof loadAuth> | undefined;
+    try {
+      auth = loadAuth(authPath);
+    } catch {
+      if (!brokerWake) return { ok: false as const, error: "Mac T3 credential unavailable", retryable: false };
+    }
+    let threads: Awaited<ReturnType<typeof readShell>> | undefined;
     if (brokerWake && auth && !routes[input.to_id ?? ""]) {
-      try { threads = await readShell(auth); } catch { threads = undefined; }
+      try {
+        threads = await readShell(auth);
+      } catch {
+        threads = undefined;
+      }
     }
     const planned = planWake({
-      routes, to_id: input.to_id, message: input.message, from_id: input.from_id, kind: input.kind,
-      cwd: input.cwd, threads, message_id: brokerWake ? input.message_id : undefined,
+      routes,
+      to_id: input.to_id,
+      message: input.message,
+      from_id: input.from_id,
+      kind: input.kind,
+      cwd: input.cwd,
+      threads,
+      message_id: brokerWake ? input.message_id : undefined,
     });
-    if (planned.error) return { ok: false, error: planned.error };
-    if (!auth) return { ok: false, error: "Mac T3 credential unavailable" };
+    if ("error" in planned && planned.error) {
+      return { ok: false as const, error: planned.error, retryable: false };
+    }
+    if (!auth) return { ok: false as const, error: "Mac T3 credential unavailable", retryable: false };
+    const threadId = planned.threadId as string;
+    const text = planned.text as string;
+    const commandId = planned.commandId as string | undefined;
     try {
-      const sent = await dispatchToThread(auth, planned.threadId, planned.text, planned.commandId);
+      const sent = await dispatchToThread(auth, threadId, text, commandId);
       const result = {
-        ok: true, to_id: input.to_id, threadId: planned.threadId, dispatchMode: sent.dispatchMode,
-        sequence: sent.sequence, threadUrl: `${auth.baseUrl}/${auth.environmentId}/${planned.threadId}`,
+        ok: true as const,
+        to_id: input.to_id,
+        threadId,
+        dispatchMode: sent.dispatchMode,
+        sequence: sent.sequence,
+        threadUrl: `${auth.baseUrl}/${auth.environmentId}/${threadId}`,
       };
       if (input.key) seen.store(input.key, result);
       log(`woke ${input.to_id} ${sent.dispatchMode} sequence ${sent.sequence ?? "?"}`);
       return result;
     } catch (error: any) {
-      const message = /^(HTTP \d+|RPC |WebSocket |Mac T3 )/.test(error.message ?? "") ? error.message : "Mac T3 dispatch failed";
+      const rawMsg = typeof error?.message === "string" ? error.message : "";
+      const message = /^(HTTP \d+|RPC |WebSocket |Mac T3 )/.test(rawMsg) ? rawMsg : "Mac T3 dispatch failed";
       log(`wake failed for ${input.to_id}: ${message}`);
-      return { ok: false, error: message };
+      return { ok: false as const, error: message, retryable: isRetryableDispatchError(message) };
     }
   }
 
@@ -130,7 +178,9 @@ export async function start() {
     if (!to_id || to_id === PEER_ID) return;
     try {
       await broker("/send-message", { ...credentials(), from_id: PEER_ID, to_id, text, kind: "notification" });
-    } catch { log(`reply to ${to_id} was not delivered`); }
+    } catch {
+      log(`reply to ${to_id} was not delivered`);
+    }
   }
 
   async function collect() {
@@ -138,16 +188,23 @@ export async function start() {
     const messages = claimed.messages ?? [];
     const done: number[] = [];
     for (const message of messages) {
-      if (message.from_id === PEER_ID) { done.push(message.id); continue; }
+      if (message.from_id === PEER_ID) {
+        done.push(message.id);
+        continue;
+      }
       const parsed = parseWakeText(message.text ?? "");
       const result = await wake({
-        to_id: parsed.to_id ?? undefined, message: parsed.message, from_id: message.from_id,
-        kind: parsed.kind ?? message.kind, key: `peers:${message.id}`,
+        to_id: parsed.to_id ?? undefined,
+        message: parsed.message,
+        from_id: message.from_id,
+        kind: parsed.kind ?? message.kind,
+        key: `peers:${message.id}`,
       });
-      if (!result.ok && result.error === "Mac T3 dispatch failed") continue;
-      await reply(message.from_id, result.ok
-        ? `woke ${result.to_id} thread ${result.threadId} (${result.dispatchMode})`
-        : `lead-wake: ${result.error}`);
+      if (!result.ok && result.retryable) continue;
+      await reply(
+        message.from_id,
+        result.ok ? `woke ${result.to_id} thread ${result.threadId} (${result.dispatchMode})` : `lead-wake: ${result.error}`,
+      );
       done.push(message.id);
     }
     if (!done.length) return;
@@ -160,9 +217,13 @@ export async function start() {
       try {
         const beat = await broker("/heartbeat", credentials());
         if (!beat.found) await register();
-      } catch { await register(); }
+      } catch {
+        await register();
+      }
       await collect();
-    } catch (error: any) { log(error.message?.startsWith("broker ") ? error.message : "broker cycle failed"); }
+    } catch (error: any) {
+      log(error?.message?.startsWith("broker ") ? error.message : "broker cycle failed");
+    }
   }
 
   await register();
@@ -170,26 +231,63 @@ export async function start() {
     hostname: process.env.LEAD_WAKE_HOST ?? "100.108.57.10",
     port: Number(process.env.LEAD_WAKE_PORT ?? 8811),
     async fetch(req) {
-      if (!authorized(req.headers.get("Authorization"), token)) return Response.json({ error: "unauthorized" }, { status: 401 });
+      if (!checkBearerHeader(req.headers.get("Authorization"), token)) {
+        return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
       const path = new URL(req.url).pathname;
       if (req.method === "GET" && path === "/health") {
         let routeCount = 0;
-        try { routeCount = Object.keys(loadRoutes(readFileSync(routesPath, "utf8"))).length; } catch { /* health still answers */ }
+        try {
+          routeCount = Object.keys(loadRoutes(readFileSync(routesPath, "utf8"))).length;
+        } catch {
+          /* health still answers */
+        }
         return Response.json({ status: "ok", peer_id: PEER_ID, routes: routeCount });
       }
       if (req.method !== "POST" || path !== "/wake") return new Response("not found", { status: 404 });
-      let body: any;
-      try { body = await req.json(); } catch { return Response.json({ ok: false, error: "invalid JSON" }, { status: 400 }); }
+      let parsed: unknown;
+      try {
+        parsed = await readLimitedJson(req);
+      } catch (e) {
+        if (e instanceof BodyError) {
+          return Response.json({ ok: false, error: e.message }, { status: e.status });
+        }
+        return Response.json({ ok: false, error: "invalid JSON" }, { status: 400 });
+      }
+      const body = (parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}) as Record<string, any>;
       const result = await wake({
-        to_id: body.to_id, message: body.message, from_id: body.from_id, kind: body.kind,
-        message_id: body.message_id, cwd: body.cwd,
-        key: body.message_id != null && body.message_id !== ""
-          ? `broker:${body.message_id}`
-          : typeof body.client_message_id === "string" ? `http:${body.client_message_id}` : undefined,
+        to_id: body.to_id,
+        message: body.message,
+        from_id: body.from_id,
+        kind: body.kind,
+        message_id: body.message_id,
+        cwd: body.cwd,
+        key:
+          body.message_id != null && body.message_id !== ""
+            ? `broker:${body.message_id}`
+            : typeof body.client_message_id === "string"
+              ? `http:${body.client_message_id}`
+              : undefined,
       });
-      return Response.json(result, { status: result.ok ? 200 : 400 });
+      const status = result.ok
+        ? 200
+        : result.error === "no-route" || String(result.error ?? "").startsWith("no wake route")
+          ? 404
+          : "retryable" in result && result.retryable
+            ? 502
+            : 400;
+      return Response.json(result, { status });
     },
   });
+
+  const shutdown = () => {
+    server.stop(true);
+    seen.db.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
   log(`listening ${server.hostname}:${server.port} as ${PEER_ID}`);
   while (true) {
     await tick();
@@ -197,4 +295,9 @@ export async function start() {
   }
 }
 
-if (import.meta.main) start().catch(() => { log("fatal startup error"); process.exit(1); });
+if (import.meta.main) {
+  start().catch(() => {
+    log("fatal startup error");
+    process.exit(1);
+  });
+}
