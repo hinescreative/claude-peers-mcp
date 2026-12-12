@@ -270,14 +270,17 @@ if (typeof document !== "undefined") {
       return;
     }
     const stale = report.hosts.filter(h => !h.seen || Date.now() - h.seen > 60000);
-    health.textContent = (report.hosts.length - stale.length) + "/" + report.hosts.length + " readers";
+    const ready=report.hosts.filter(h=>h.recovery && !stale.includes(h)).length;
+    health.textContent = (report.hosts.length - stale.length) + "/" + report.hosts.length + " readers · " + ready + " recovery queues";
     const filter = $("receipt-filter").value, term = norm($("receipt-search").value);
     const rows = report.receipts.filter(r =>
       (filter === "all" || filter === r.state ||
-        (filter === "attention" && ["failed", "timed_out", "unconfirmed"].includes(r.state))) &&
+        (filter === "attention" && r.intent==="requested" && (["failed","timed_out"].includes(r.state) ||
+          (r.state==="available" && !r.attempted && !r.offered && r.freshSource)))) &&
       [r.host, r.toHost, r.source, r.target, r.id, r.run].some(v => norm(v).includes(term)));
     note.textContent = (stale.length ? "Stale readers · " + stale.map(h=>h.host).join(", ") + ". " : "") +
-      rows.length + " shown · Up to 24 hours. Available means a result exists in T3. Opening a thread won’t wake it.";
+      rows.length + " shown · Up to 24 hours. Available means an answer exists. A read attempt alone can’t prove it reached the sender." +
+      (report.hosts.some(h=>h.skew) ? " Clock skew detected." : "");
     const labels = {
       received:["Verified read","lime"], available:["Available","cyan"], failed:["Failed","crimson"],
       timed_out:["Wait timed out","amber"], unconfirmed:["Unconfirmed","amber"],
@@ -291,7 +294,10 @@ if (typeof document !== "undefined") {
     if (list.contains(document.activeElement)) return;
     list.replaceChildren(...rows.map(r => {
       const [label,color] = labels[r.state] || labels.unconfirmed;
-      const details = [r.delivery, r.status, r.waits + (r.waits === 1 ? " wait" : " waits")];
+      const details = [r.delivery,r.status, r.intent==="requested" ? r.waits + (r.waits === 1 ? " wait" : " waits") : "reply intent unknown"];
+      if(r.offered)details.push("offered in inbox");
+      if(r.attempted && r.state!=="received")details.push("read attempted");
+      if(!r.freshSource)details.push("sender offline or stale");
       if (r.timeout) details.push("timeout recorded");
       return el("div", {className:"receipt-row"}, [
         el("strong",{className:"accent-"+color, text:label}),
@@ -303,7 +309,7 @@ if (typeof document !== "undefined") {
           el("small",{text:r.id, title:r.run})]),
       ]);
     }));
-    if (!rows.length) list.append(el("div",{className:"empty-state",text:"No matching requests."}));
+    if (!rows.length) list.append(el("div",{className:"empty-state",text:"No matching activity."}));
   }
 
   async function refreshReceipts() {

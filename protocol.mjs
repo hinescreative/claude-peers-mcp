@@ -75,13 +75,13 @@ export function matchWorktree(threads, cwd) {
  * @returns {{error?:string, threadId?:string, text?:string, commandId?:string}}
  */
 export function planWake({ routes, to_id, message, from_id, kind, cwd, threads, message_id }) {
-  if (kind !== undefined && kind !== "request") return { error: "only requests can wake a thread" };
+  if (kind !== "request") return { error: "only requests can wake a thread" };
   if (!PEER_ID.test(to_id ?? "")) return { error: "to_id must match [a-zA-Z0-9_-]{3,64}" };
   const broker = message_id !== undefined && message_id !== null && message_id !== "";
   const body = String(message ?? "").trim();
   if (!broker && !body) return { error: "message is empty" };
   if (!broker && body.length > MAX_MESSAGE) return { error: "message is too long" };
-  const threadId = routes?.[to_id]?.threadId ?? matchWorktree(threads, cwd);
+  const threadId = (routes && Object.hasOwn(routes,to_id) ? routes[to_id]?.threadId : null) ?? (broker ? matchWorktree(threads,cwd) : null);
   if (!threadId) return { error: broker ? "no-route" : `no wake route for ${to_id}` };
   return {
     threadId,

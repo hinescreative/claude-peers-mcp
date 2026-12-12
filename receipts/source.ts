@@ -12,9 +12,10 @@ export type Send = {
   run: string;
   at: number;
   delivery: string;
+  expectsOutput?: boolean;
 };
 export type Check = {
-  kind: "wait" | "read";
+  kind: "wait" | "read" | "attempt";
   source: string;
   target: string;
   env: string;
@@ -36,6 +37,7 @@ export type Incoming = {
   status: string;
   answer: string | null;
   primary: boolean;
+  completedAt?: number;
 };
 export type Fact = Send | Check | Incoming;
 export const terminal = new Set([
@@ -82,8 +84,10 @@ export function toolFacts(tool: any, local: string): (Send | Check)[] {
   if (!valid(env) || !valid(target) || !Number.isFinite(at)) return [];
   const base = { source: tool.threadId, target, at, env };
   if (match[1] === "read") {
-    if (result.thread?.threadId !== target || !Array.isArray(result.items))
-      return [];
+    if (result.thread?.threadId !== target) return [];
+    // A trimmed read proves that the thread was opened, not which answer was read.
+    const attempt: Check = { ...base, kind: "attempt", run: "*" };
+    if (!Array.isArray(result.items)) return [attempt];
     const reads = new Map<string, string[]>();
     for (const i of result.items) {
       if (
@@ -102,6 +106,7 @@ export function toolFacts(tool: any, local: string): (Send | Check)[] {
       ids.push(i.messageId);
       reads.set(i.runId, ids);
     }
+    if (!reads.size) return [attempt];
     return Array.from(reads, ([run, answers]) => ({
       ...base,
       kind: "read",
@@ -124,6 +129,7 @@ export function toolFacts(tool: any, local: string): (Send | Check)[] {
         run,
         message: result.messageId,
         delivery: result.delivery,
+        ...(input.outputSchema ? { expectsOutput: true } : {}),
       },
     ];
   }
@@ -138,10 +144,17 @@ export function toolFacts(tool: any, local: string): (Send | Check)[] {
       output:
         result.status === "completed" &&
         result.timedOut === false &&
-        result.output != null &&
+        hasOutput(result.output) &&
         (!result.resultRun || result.resultRun.runId === run),
     },
   ];
+}
+
+function hasOutput(v: unknown): boolean {
+  if (v == null) return false;
+  if (typeof v === "string") return v.trim().length > 0;
+  if (typeof v === "object") return Object.values(v).some(hasOutput);
+  return typeof v === "number" || typeof v === "boolean";
 }
 
 const messages = "orchestration_v2_projection_messages";
@@ -165,16 +178,22 @@ export function openSource() {
 }
 
 // Keep the answer at its source. Re-check the whole tuple before an explicit pickup.
-export function pickup(db: Database, item: Incoming, env: string): string {
+export type RequestKey = Pick<
+  Incoming,
+  "source" | "target" | "message" | "run" | "from"
+> & { answer?: string | null };
+
+export function resolveAnswer(db: Database, item: RequestKey, env: string) {
   const current = db
     .query(
-      `SELECT json_extract(a.payload_json,'$.text') AS text
+      `SELECT json_extract(a.payload_json,'$.text') AS text, a.message_id AS answer
     FROM ${messages} m JOIN ${runs} r ON m.run_id=r.run_id AND m.thread_id=r.thread_id
     JOIN ${messages} a ON a.run_id=r.run_id AND a.thread_id=m.thread_id
     WHERE m.message_id=? AND m.thread_id=? AND m.run_id=? AND m.role='user'
       AND coalesce(json_extract(m.payload_json,'$.linkedSender.threadId'),json_extract(m.payload_json,'$.senderThreadId'))=?
       AND coalesce(json_extract(m.payload_json,'$.linkedSender.environmentId'),?)=? AND json_extract(r.payload_json,'$.userMessageId')=m.message_id
-      AND r.status='completed' AND a.message_id=? AND a.message_id=(${answerQuery})`,
+      AND json_extract(m.payload_json,'$.creationSource')='mcp'
+      AND r.status='completed' AND a.message_id=(${answerQuery})`,
     )
     .get(
       item.message,
@@ -183,12 +202,19 @@ export function pickup(db: Database, item: Incoming, env: string): string {
       item.source,
       env,
       item.from,
-      item.answer,
       item.target,
       item.run,
-    ) as { text: string } | null;
-  if (!current?.text) throw Error("Result unavailable");
-  return current.text;
+    ) as { text: string; answer: string } | null;
+  if (
+    !current?.text ||
+    (item.answer !== undefined && current.answer !== item.answer)
+  )
+    throw Error("Result unavailable");
+  return current;
+}
+
+export function pickup(db: Database, item: Incoming, env: string) {
+  return resolveAnswer(db, item, env).text;
 }
 
 // Bounded cold start. Thereafter use rowid ranges and revisit unfinished rows by primary key.
@@ -217,6 +243,7 @@ export function scanner(db: Database, env: string) {
     db.query(`SELECT m.message_id message,m.thread_id target,m.run_id run,m.created_at created,
     coalesce(json_extract(m.payload_json,'$.linkedSender.threadId'),json_extract(m.payload_json,'$.senderThreadId')) source,
     json_extract(m.payload_json,'$.linkedSender.environmentId') as 'from', r.status,
+    json_extract(r.payload_json,'$.completedAt') completed,
     json_extract(r.payload_json,'$.userMessageId')=m.message_id isPrimary
     FROM ${messages} m LEFT JOIN ${runs} r ON m.run_id=r.run_id AND m.thread_id=r.thread_id
     WHERE m.message_id=? AND m.role='user' AND json_extract(m.payload_json,'$.creationSource')='mcp'`);
@@ -254,7 +281,11 @@ export function scanner(db: Database, env: string) {
     }
     for (const id of open) {
       const row = inbound.get(id) as
-        | (Incoming & { created: string; isPrimary: number })
+        | (Incoming & {
+            created: string;
+            isPrimary: number;
+            completed?: string;
+          })
         | null;
       if (!row || Date.parse(row.created) < now - retention) {
         open.delete(id);
@@ -280,6 +311,9 @@ export function scanner(db: Database, env: string) {
         status,
         at: Date.parse(row.created),
         primary: !!row.isPrimary,
+        ...(row.completed && Number.isFinite(Date.parse(row.completed))
+          ? { completedAt: Date.parse(row.completed) }
+          : {}),
         answer,
       });
       if (
@@ -294,4 +328,8 @@ export function scanner(db: Database, env: string) {
     return { env, at: now, facts: [...facts.values()] };
   };
 }
-export type Snapshot = ReturnType<ReturnType<typeof scanner>>;
+export type Snapshot = ReturnType<ReturnType<typeof scanner>> & {
+  skew?: boolean;
+  recovery?: boolean;
+  offered?: string[];
+};

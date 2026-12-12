@@ -102,6 +102,8 @@ export async function start() {
     message_id?: number | string;
     cwd?: string;
   }) {
+    if (input.kind!=="request" || !input.key || input.key.length>240 || /[\r\n]/.test(input.key))
+      return {ok:false as const,error:"explicit request and stable id required",retryable:false};
     if (input.key) {
       const prior = seen.recall(input.key);
       if (prior) return prior;
@@ -153,7 +155,7 @@ export async function start() {
     const threadId = planned.threadId as string;
     const text = planned.text as string;
     // Retry the same T3 command even if we lose the response before saving the receipt.
-    const commandId = planned.commandId ?? (input.key ? wakeCommandId(input.key) : undefined);
+    const commandId = planned.commandId ?? wakeCommandId(input.key);
     try {
       const sent = await dispatchToThread(auth, threadId, text, commandId);
       const result = {
@@ -198,8 +200,9 @@ export async function start() {
         to_id: parsed.to_id ?? undefined,
         message: parsed.message,
         from_id: message.from_id,
-        kind: message.kind === "request" ? parsed.kind ?? "request" : message.kind,
-        key: `peers:${message.id}`,
+        kind: message.kind === "request" && parsed.kind === "request" &&
+          (process.env.LEAD_WAKE_SENDERS??"").split(",").map(s=>s.trim()).includes(message.from_id) ? "request" : "notification",
+        key: `peers:${message.from_id}:${message.id}`,
       });
       if (!result.ok && result.retryable) continue;
       await reply(
@@ -232,7 +235,12 @@ export async function start() {
     hostname: process.env.LEAD_WAKE_HOST ?? "100.108.57.10",
     port: Number(process.env.LEAD_WAKE_PORT ?? 8811),
     async fetch(req) {
-      if (!checkBearerHeader(req.headers.get("Authorization"), token)) {
+      const direct=process.env.LEAD_WAKE_DIRECT_TOKEN;
+      const relay=process.env.LEAD_WAKE_BROKER_TOKEN;
+      const header=req.headers.get("Authorization");
+      const viaRelay=!!relay && relay!==token && relay!==direct && checkBearerHeader(header,relay);
+      const viaDirect=!!direct && direct!==token && direct!==relay && checkBearerHeader(header,direct);
+      if (!viaDirect && !viaRelay && !checkBearerHeader(header,token)) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
       const path = new URL(req.url).pathname;
@@ -256,6 +264,19 @@ export async function start() {
         return Response.json({ ok: false, error: "invalid JSON" }, { status: 400 });
       }
       const body = (parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}) as Record<string, any>;
+      const brokerRequest = body.message_id != null;
+      if (body.kind !== "request" || (brokerRequest && (!Number.isSafeInteger(body.message_id) || body.message_id<1))) {
+        return Response.json({ok:false,error:"explicit request and valid id required"},{status:400});
+      }
+      if (!brokerRequest) {
+        // An ordinary broker credential never authorizes arbitrary text into T3.
+        if (!viaDirect)
+          return Response.json({ok:false,error:"direct dispatch disabled or unauthorized"},{status:403});
+        if (typeof body.client_message_id !== "string" || !/^[a-zA-Z0-9:_-]{1,128}$/.test(body.client_message_id))
+          return Response.json({ok:false,error:"stable client id required"},{status:400});
+      } else if (!viaRelay) {
+        return Response.json({error:"unauthorized"},{status:401});
+      }
       const result = await wake({
         to_id: body.to_id,
         message: body.message,
@@ -267,7 +288,7 @@ export async function start() {
           body.message_id != null && body.message_id !== ""
             ? `broker:${body.message_id}`
             : typeof body.client_message_id === "string"
-              ? `http:${body.client_message_id}`
+              ? `http:${body.to_id}:${body.client_message_id}`
               : undefined,
       });
       const status = result.ok

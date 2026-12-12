@@ -4,13 +4,15 @@ import {
   toolFacts,
   scanner,
   pickup,
+  type Snapshot,
   type Send,
   type Incoming,
   type Check,
 } from "./source.ts";
 import { ledger, publicReport, type Fleet } from "./ledger.ts";
-import { inbox } from "./report.ts";
-import { elect } from "../shared/t3.ts";
+import { initQueue, stage, nextReply } from "./recovery.ts";
+import { readerCommand } from "./transport.ts";
+import { isPublisher, managedEntry } from "../shared/t3.ts";
 
 const now = Date.now(),
   iso = new Date(now).toISOString();
@@ -120,9 +122,6 @@ test("PC to Mini pattern: timeout, completion, then exact answer read", () => {
   });
   const report = publicReport(f, ["one", "two"], now);
   expect(report.receipts[0]).not.toHaveProperty("handle");
-  expect(inbox(report, "a", "sender")).toHaveLength(1);
-  expect(inbox(report, "b", "sender")).toHaveLength(0);
-  expect(inbox(report, "a", "other")).toHaveLength(0);
   expect(ledger(fleet(timeout, check, read), now)[0]?.state).toBe("received");
   expect(ledger(fleet({ ...check, output: true }), now)[0]?.state).toBe(
     "received",
@@ -166,7 +165,11 @@ test("trimmed sends can be identified from authenticated receiver provenance", (
     delivery: "observed",
   });
   f.delete("one");
-  expect(ledger(f, now)[0]?.state).toBe("unconfirmed");
+  expect(ledger(f, now)[0]).toMatchObject({
+    state: "available",
+    freshSource: false,
+    handle: arrival,
+  });
 });
 
 test("only a complete matching assistant item is read evidence", () => {
@@ -197,10 +200,10 @@ test("only a complete matching assistant item is read evidence", () => {
       "a",
     );
   expect(facts({})[0]).toMatchObject({ answers: ["final"] });
-  expect(facts({ textTruncated: true })).toEqual([]);
-  expect(facts({ sourceThreadId: "fork" })).toEqual([]);
-  expect(facts({ type: "reasoning" })).toEqual([]);
-  expect(facts({ text: "" })).toEqual([]);
+  expect(facts({ textTruncated: true })[0]?.kind).toBe("attempt");
+  expect(facts({ sourceThreadId: "fork" })[0]?.kind).toBe("attempt");
+  expect(facts({ type: "reasoning" })[0]?.kind).toBe("attempt");
+  expect(facts({ text: "" })[0]?.kind).toBe("attempt");
 });
 
 test("read-only scanner follows a running tool and linked request, recovers only its final answer", () => {
@@ -269,11 +272,172 @@ test("read-only scanner follows a running tool and linked request, recovers only
   db.close();
 });
 
-test("one tool publisher per T3 parent, dead owners release their slot", () => {
-  const db = new Database(":memory:");
-  expect(elect(db, "key", 12, () => true)).toBe(true);
-  expect(elect(db, "key", 13, () => true)).toBe(false);
-  expect(elect(db, "other", 14, () => true)).toBe(true);
-  expect(elect(db, "key", 13, () => false)).toBe(true);
+test("the marked T3 entry always publishes, regardless of launch order or restart", () => {
+  const legacy = { T3CODE_THREAD_ID: "thread" };
+  expect(
+    managedEntry({
+      enabled: true,
+      transport: { env: [{ name: "PEERS_T3_MANAGED", value: "1" }] },
+    }),
+  ).toBe(true);
+  expect(
+    managedEntry({
+      enabled: false,
+      transport: { env: { PEERS_T3_MANAGED: "1" } },
+    }),
+  ).toBe(false);
+  const managed = { ...legacy, PEERS_T3_MANAGED: "1" };
+  for (const env of [legacy, managed, managed, legacy]) {
+    expect(isPublisher(env, () => true)).toBe(env === managed);
+  }
+  expect(isPublisher({}, () => true)).toBe(true);
+  expect(isPublisher(legacy, () => false)).toBe(true);
+});
+
+test("only actual requests enter recovery and only the sender gets a verified answer once", async () => {
+  const db = initQueue(new Database(":memory:"));
+  const address = { from: "a", source: "sender" };
+  const offer = async () => ({ text: "private answer", answer: "msg" });
+  const queue = (...facts: Snapshot["facts"]) =>
+    stage(db, { env: "a", at: now, facts }, now - 5000);
+  for (const items of [
+    [sent],
+    [check],
+    [sent, { ...check, output: true }],
+    [sent, check, { ...check, kind: "attempt" as const, run: "*" }],
+    [{ ...sent, delivery: "steered" }, check],
+    [sent, { ...check, run: "other" }],
+  ]) {
+    queue(...items);
+    expect(await nextReply(db, address, offer, now + 90_000)).toBeUndefined();
+  }
+  queue(sent, check);
+  expect(await nextReply(db, address, offer, now)).toBeUndefined();
+  expect(
+    await nextReply(db, { ...address, source: "wrong" }, offer, now + 61000),
+  ).toBeUndefined();
+  expect(
+    await nextReply(db, { ...address, from: "other" }, offer, now + 61000),
+  ).toBeUndefined();
+  const both = await Promise.all([
+    nextReply(db, address, offer, now + 61000),
+    nextReply(db, address, offer, now + 61000),
+  ]);
+  expect(both.filter(Boolean)).toHaveLength(1);
+  expect(both[0]).toMatchObject({
+    text: "private answer",
+    runId: sent.run,
+    messageId: "msg",
+  });
+  queue(sent, check);
+  expect(await nextReply(db, address, offer, now + 200_000)).toBeUndefined();
+  expect(JSON.stringify(db.query("SELECT * FROM pending").all())).not.toContain(
+    "private answer",
+  );
   db.close();
+});
+
+test("failed lookups stay retrievable, and a concurrent native read cancels the offer", async () => {
+  const db = initQueue(new Database(":memory:"));
+  const address = { from: "a", source: "sender" };
+  const snap = { env: "a", at: now, facts: [sent, check] };
+  stage(db, snap, now - 5000);
+  await expect(
+    nextReply(
+      db,
+      address,
+      async () => {
+        throw Error("asleep");
+      },
+      now + 61000,
+    ),
+  ).rejects.toThrow("asleep");
+  let calls = 0;
+  const res = await nextReply(
+    db,
+    address,
+    async () => {
+      calls++;
+      stage(db, { ...snap, facts: [sent, check, read] }, now - 5000);
+      return { text: "another", answer: "123" };
+    },
+    now + 200000,
+  );
+  expect(calls).toBe(1);
+  expect(res).toBeUndefined();
+  db.close();
+});
+
+test("reading progress never suppresses recovery of a later answer", async () => {
+  for (const answer of ["final", "progress"]) {
+    const db = initQueue(new Database(":memory:"));
+    stage(
+      db,
+      {
+        env: "a",
+        at: now,
+        facts: [sent, check, { ...read, answers: [answer] }],
+      },
+      now - 5000,
+    );
+    const result = await nextReply(
+      db,
+      { from: "a", source: "sender" },
+      async () => ({ answer: "final", text: "final result" }),
+      now + 61000,
+    );
+    expect(!!result).toBe(answer === "progress");
+    db.close();
+  }
+});
+
+test("a completed wait with no usable output and a header-only read are not delivery", () => {
+  const trimmed = toolFacts(
+    {
+      toolName: "t3-code.t3_thread_read",
+      threadId: "sender",
+      input: { threadId: "receiver", environmentId: "b" },
+      status: "completed",
+      updatedAt: iso,
+      output: { thread: { threadId: "receiver" } },
+    },
+    "a",
+  );
+  const f = fleet(check, ...(trimmed as Check[]));
+  f.get("two")!.facts = [{ ...arrival, completedAt: now - 10 }];
+  expect(ledger(f, now)[0]).toMatchObject({
+    attempted: true,
+    state: "available",
+    intent: "requested",
+  });
+  expect(ledger(fleet(), now)[0]?.intent).toBe("unknown");
+  for (const output of [" ", {}, [], null, { answer: "" }]) {
+    const facts = toolFacts(
+      {
+        toolName: "t3-code.t3_thread_wait",
+        threadId: "sender",
+        status: "completed",
+        updatedAt: iso,
+        input: { threadId: "receiver" },
+        output: {
+          threadId: "receiver",
+          runId: "run:1",
+          status: "completed",
+          timedOut: false,
+          output,
+        },
+      },
+      "a",
+    );
+    expect(facts[0]).toMatchObject({ kind: "wait", output: false });
+  }
+});
+
+test("a fixed reader command has no executable stdin and refuses untrusted arguments", () => {
+  expect(readerCommand("machine", false, "once").slice(-2)).toEqual([
+    "mcp-servers/claude-peers-mcp/receipts/reader.ts",
+    "once",
+  ]);
+  expect(() => readerCommand("machine bad", false)).toThrow();
+  expect(() => readerCommand("machine", false, ";")).toThrow();
 });

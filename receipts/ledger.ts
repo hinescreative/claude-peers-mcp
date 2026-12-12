@@ -59,6 +59,11 @@ export function ledger(fleet: Fleet, now = Date.now()) {
         });
     }
   }
+  const counts = new Map<string, number>();
+  for (const s of sends.values()) {
+    const k = key(s.env, s.message);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
   const receipts = [];
   for (const [identity, s] of sends) {
     const toHost = hosts.get(s.env);
@@ -78,30 +83,41 @@ export function ledger(fleet: Fleet, now = Date.now()) {
       .sort((a, b) => a.at - b.at);
     const timeout = waits.some((c) => c.timeout);
     const status = exact?.status ?? waits.at(-1)?.status ?? "unknown";
-    const ambiguous = s.delivery === "steered" || (exact && !exact.primary);
+    const ambiguous =
+      counts.get(key(s.env, s.message)) !== 1 ||
+      s.delivery === "steered" ||
+      (exact && !exact.primary);
     const read =
       exact?.answer &&
       evidence.some(
         (c) => c.kind === "read" && c.answers?.includes(exact.answer!),
       );
-    const fresh =
-      now - (fleet.get(s.host)?.at ?? 0) < staleAfter &&
-      !!toHost &&
-      now - fleet.get(toHost)!.at < staleAfter;
+    const freshTarget = !!toHost && now - fleet.get(toHost)!.at < staleAfter;
+    const freshSource = now - (fleet.get(s.host)?.at ?? 0) < staleAfter;
+    const intent = waits.length || s.expectsOutput ? "requested" : "unknown";
+    const attempted =
+      !!exact?.completedAt &&
+      (checks.get(key(s.from, s.source, s.env, s.target, "*")) ?? []).some(
+        (c) => c.kind === "attempt" && c.at >= exact.completedAt!,
+      );
     let state: string;
-    if (["failed", "cancelled", "interrupted", "rolled_back"].includes(status))
+    if (ambiguous || (incoming && !exact)) state = "unconfirmed";
+    else if (
+      ["failed", "cancelled", "interrupted", "rolled_back"].includes(status)
+    )
       state = "failed";
-    else if (ambiguous || (incoming && !exact)) state = "unconfirmed";
     else if (read || waits.some((c) => c.output)) state = "received";
-    else if (!fresh) state = "unconfirmed";
+    else if (!freshTarget) state = "unconfirmed";
     else if (exact?.answer) state = "available";
     else if (status === "completed") state = "unconfirmed";
     else if (waits.at(-1)?.timeout) state = "timed_out";
     else if (waits.length) state = "waiting";
     else if (exact) state = "running";
     else state = "sent";
+    const id = createHash("sha256").update(identity).digest("hex").slice(0, 20);
     receipts.push({
-      id: createHash("sha256").update(identity).digest("hex").slice(0, 20),
+      id,
+      offered: fleet.get(s.host)?.offered?.includes(id) ?? false,
       at: s.at,
       from: s.from,
       source: s.source,
@@ -113,10 +129,16 @@ export function ledger(fleet: Fleet, now = Date.now()) {
       state,
       status,
       delivery: s.delivery,
+      intent,
+      attempted,
+      freshSource,
       waits: waits.length,
       timeout,
       // Private pickup handle. Omit from HTTP responses.
-      handle: state === "available" ? exact : null,
+      handle:
+        freshTarget && exact?.answer && !ambiguous && status === "completed"
+          ? exact
+          : null,
     });
   }
   return receipts.sort((a, b) => b.at - a.at);
@@ -132,6 +154,8 @@ export function publicReport(
     hosts: expected.map((host) => ({
       host,
       seen: fleet.get(host)?.at ?? null,
+      skew: fleet.get(host)?.skew ?? false,
+      recovery: fleet.get(host)?.recovery ?? false,
     })),
     receipts: ledger(fleet, now).map(({ handle, ...r }) => r),
   };

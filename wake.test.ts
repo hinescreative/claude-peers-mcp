@@ -9,7 +9,7 @@ test("a broker wake uses one command id and the fixed line", () => {
   expect(wakeCommandId(7)).toBe(wakeCommandId(7));
   expect(wakeCommandId(7)).not.toBe(wakeCommandId(8));
   expect(wakeCommandId(7)[14]).toBe("5");
-  const planned = planWake({
+  const planned = planWake({kind:"request",
     routes: { "mac-shaw": { threadId: THREAD } },
     to_id: "mac-shaw",
     message_id: 7,
@@ -30,7 +30,7 @@ test("a worktree match is one live non-fork thread, and a route file wins", () =
     { id: THREAD, worktreePath: WORKTREE, archivedAt: null },
     { id: "mcp:33333333-3333-4333-8333-333333333333", worktreePath: WORKTREE, archivedAt: null },
   ], WORKTREE)).toBeNull();
-  const routed = planWake({
+  const routed = planWake({kind:"request",
     routes: { "codex-seat": { threadId: "mcp:44444444-4444-4444-8444-444444444444" } },
     to_id: "codex-seat",
     message_id: 1,
@@ -38,10 +38,17 @@ test("a worktree match is one live non-fork thread, and a route file wins", () =
     threads,
   });
   expect(routed.threadId).toBe("mcp:44444444-4444-4444-8444-444444444444");
-  const matched = planWake({ routes: {}, to_id: "codex-seat", message_id: 1, cwd: WORKTREE, threads });
+  const matched = planWake({ kind:"request",routes: {}, to_id: "codex-seat", message_id: 1, cwd: WORKTREE, threads });
   expect(matched.threadId).toBe(THREAD);
-  const missing = planWake({ routes: {}, to_id: "codex-seat", message_id: 1, cwd: "/tmp/nope", threads });
+  const missing = planWake({ kind:"request",routes: {}, to_id: "codex-seat", message_id: 1, cwd: "/tmp/nope", threads });
   expect(missing.error).toBe("no-route");
+});
+
+test("direct work needs explicit intent and a named destination",()=>{
+  const input={routes:{},to_id:"codex-seat",message:"hello",cwd:WORKTREE,threads:[{id:THREAD,worktreePath:WORKTREE}]};
+  expect(planWake(input).error).toContain("only requests");
+  expect(planWake({...input,kind:"request"}).error).toContain("no wake route");
+  expect(planWake({...input,kind:"request",routes:{"codex-seat":{threadId:THREAD}}}).threadId).toBe(THREAD);
 });
 
 test("the parent-death predicate notices a new parent and ignores pid 1", () => {
@@ -593,6 +600,13 @@ test("a request to lead-wake comes back as a reply the sender can read", async (
   });
   try {
     expect(await waitRuntime("lead-wake")).toBe("hosted");
+    const probeWake = (body:object)=>fetch("http://127.0.0.1:18811/wake",{
+      method:"POST",headers:{Authorization:"Bearer test-token","Content-Type":"application/json"},
+      body:JSON.stringify(body),
+    });
+    expect((await probeWake({to_id:"target",message:"no intent"})).status).toBe(400);
+    expect((await probeWake({to_id:"target",message:"direct",kind:"request",client_message_id:"test-1"})).status).toBe(403);
+    expect((await probeWake({to_id:"target",message_id:1,kind:"request"})).status).toBe(401);
     const before = wakes.length;
     const sent = await post("/send-message", {
       from_id: "mac-sender", to_id: "lead-wake", text: "to: nobody-home\nhello there",

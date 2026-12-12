@@ -151,9 +151,9 @@ function removeBufferedMessages(messageIds: number[]): void {
 
 // --- MCP Server ---
 
-const publisher = await isPublisher(BROKER_URL, !!process.env.CLAUDE_PEERS_BROKER_URL);
+const publisher = isPublisher();
 const mcp = new Server(
-  { name: "claude-peers", version: "0.6.0" },
+  { name: "claude-peers", version: "0.6.1" },
   {
     capabilities: {
       ...(CHANNEL_DISABLED || !publisher ? {} : { experimental: { "claude/channel": {} } }),
@@ -164,6 +164,8 @@ const mcp = new Server(
 When you receive a channel or peer-message, call ack_message with message_ids: [id] after reading it. For kind=request, reply using send_message with kind=reply and reply_to_id set to that message_id. Replies and notifications do not request another answer. Legacy messages without kind can be answered with the legacy send_message fields.
 
 Read the from_id, from_summary, from_cwd, and from_machine attributes to understand who sent the message and which machine they're on. Reply by calling send_message with their from_id.
+
+Inside T3, keep using native T3 tools for thread communication. For a required answer use an output schema if supported. Wait on the exact run and read its final answer if the wait returns status only. After a timeout continue the wait, never resend the work. check_messages also recovers outstanding native results for this requester.
 
 Available tools:
 - peer_status: Show this instance's own peer ID, nickname, broker, cwd, and summary

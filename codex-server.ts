@@ -50,9 +50,9 @@ const rt = createPeerRuntime({
   unregisterOnExit: false,
 });
 
-const publisher = await isPublisher(BROKER_URL, true);
+const publisher = isPublisher();
 const mcp = new Server(
-  { name: "codex-peers", version: "0.6.0" },
+  { name: "codex-peers", version: "0.6.1" },
   {
     capabilities: { tools: {} },
     instructions: !publisher ? undefined : `You are connected to the claude-peers network as a Codex peer.
