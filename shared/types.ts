@@ -33,6 +33,13 @@ export interface Message {
   delivered: boolean;
   kind: MessageKind;
   reply_to_id: number | null;
+  from_nickname?: string | null;
+  from_machine?: string | null;
+  from_cwd?: string | null;
+  from_summary?: string | null;
+  delivery_attempts?: number;
+  dead_lettered?: boolean;
+  channel?: string | null;
 }
 
 export type MessageKind = "request" | "reply" | "notification";
@@ -131,10 +138,9 @@ export interface SendMessageResponse {
   duplicate?: boolean;
   error?: string;
   wake?: "sent" | "failed" | "no-route" | "unconfigured";
-  /** The peer id the message was stored for; differs from the request when a nickname was resolved. */
-  to_id?: string;
-  /** The nickname the sender used, when the broker resolved it to to_id. */
+  to_id?: PeerId;
   resolved_from?: string;
+  resolved_to_id?: PeerId;
 }
 
 export interface PollMessagesRequest {
@@ -147,6 +153,7 @@ export interface PollMessagesResponse {
 
 export interface ClaimMessagesRequest extends LeaseCredentials {
   id: PeerId;
+  wait_ms?: number;
 }
 
 export interface ClaimMessagesResponse {
@@ -161,8 +168,236 @@ export interface AckMessagesRequest extends LeaseCredentials {
 export interface AckMessagesResponse {
   ok: boolean;
   acked: number;
+  acked_ids?: number[];
+}
+
+export interface MessageStatusRequest {
+  id: number;
+}
+
+export interface MessageStatusResponse {
+  found: boolean;
+  id?: number;
+  from_id?: PeerId;
+  to_id?: PeerId;
+  kind?: MessageKind;
+  reply_to_id?: number | null;
+  sent_at?: string;
+  state?: "queued" | "claimed" | "delivered" | "dead_lettered";
+  delivery_attempts?: number;
+  replies?: Message[];
 }
 
 export interface UnregisterRequest extends LeaseCredentials {
   id: PeerId;
+}
+
+export interface BroadcastRequest extends LeaseCredentials {
+  from_id: PeerId;
+  scope: "machine" | "directory" | "repo" | "fleet";
+  text: string;
+  kind?: "notification" | "request";
+  active_only?: boolean;
+  runtime?: string;
+  cwd?: string;
+  git_root?: string | null;
+  machine?: string;
+}
+
+export interface BroadcastResponse {
+  ok: boolean;
+  sent_count: number;
+  recipients: Array<{ to_id: PeerId; message_id: number }>;
+}
+
+export interface ThreadResponse {
+  found: boolean;
+  root_id?: number;
+  root?: Message;
+  messages?: Message[];
+}
+
+export interface WaitForReplyResponse {
+  found: boolean;
+  message_id?: number;
+  replied: boolean;
+  replies: Message[];
+  status?: "queued" | "claimed" | "delivered" | "dead_lettered";
+}
+
+export interface DeadLettersRequest {
+  action?: "list" | "replay" | "discard";
+  to_id?: PeerId;
+  message_ids?: number[];
+  limit?: number;
+}
+
+export interface DeadLettersResponse {
+  ok: boolean;
+  messages?: Message[];
+  replayed?: number;
+  replayed_ids?: number[];
+  discarded?: number;
+}
+
+export interface RecentMessageSummary {
+  id: number;
+  from_id: PeerId;
+  to_id: PeerId;
+  from_nickname: string | null;
+  from_machine: string | null;
+  kind: MessageKind;
+  reply_to_id: number | null;
+  sent_at: string;
+  delivered: boolean;
+  dead_lettered: boolean;
+  delivery_attempts: number;
+  text_preview: string;
+  channel?: string | null;
+}
+
+export interface RecentMessagesResponse {
+  ok: boolean;
+  supported?: boolean;
+  messages: RecentMessageSummary[];
+}
+
+export interface BrokerMetrics {
+  version: string;
+  uptime_s: number;
+  peers: number;
+  active_leases: number;
+  unread_messages: number;
+  dead_letter_messages: number;
+  total_messages: number;
+  channels?: number;
+  kv_keys?: number;
+  sse_subscribers?: number;
+  db_size_bytes: number;
+  counters: {
+    sent: number;
+    broadcast: number;
+    published?: number;
+    claimed: number;
+    acked: number;
+  };
+  wake_stats: {
+    sent: number;
+    failed: number;
+    no_route: number;
+    unconfigured: number;
+  };
+  waiters: {
+    message_waiters: number;
+    reply_waiters: number;
+  };
+}
+
+// --- v0.5.0: Real-time SSE events, Topic Channels, and Fleet Blackboard ---
+
+export type FleetEventType =
+  | "peer.registered"
+  | "peer.unregistered"
+  | "peer.state"
+  | "peer.updated"
+  | "message.sent"
+  | "message.broadcast"
+  | "message.acked"
+  | "message.replayed"
+  | "channel.subscribed"
+  | "channel.unsubscribed"
+  | "channel.published"
+  | "kv.set"
+  | "kv.deleted";
+
+export interface FleetEvent {
+  seq: number;
+  type: FleetEventType;
+  ts: string;
+  data: Record<string, unknown>;
+}
+
+export interface ChannelSubscribeRequest extends LeaseCredentials {
+  id: PeerId;
+  channel: string;
+}
+
+export interface ChannelSubscribeResponse {
+  ok: boolean;
+  channel: string;
+  subscribed: boolean;
+}
+
+export interface ChannelPublishRequest extends LeaseCredentials {
+  from_id: PeerId;
+  channel: string;
+  text: string;
+  kind?: "notification" | "request";
+  exclude_sender?: boolean;
+}
+
+export interface ChannelPublishResponse {
+  ok: boolean;
+  channel: string;
+  sent_count: number;
+  recipients: Array<{ to_id: PeerId; message_id: number }>;
+}
+
+export interface ChannelSummary {
+  channel: string;
+  subscribers: PeerId[];
+  subscriber_count: number;
+  message_count: number;
+  last_message_at: string | null;
+}
+
+export interface ChannelsResponse {
+  ok: boolean;
+  supported?: boolean;
+  channels: ChannelSummary[];
+}
+
+export interface KvEntry {
+  key: string;
+  value: string;
+  owner_id: string | null;
+  version: number;
+  expires_at: string | null;
+  updated_at: string;
+}
+
+export interface KvSetRequest extends LeaseCredentials {
+  key: string;
+  value: string;
+  owner_id?: PeerId | null;
+  ttl_ms?: number | null;
+  expected_version?: number | null;
+  if_absent?: boolean;
+}
+
+export interface KvSetResponse {
+  ok: boolean;
+  entry: KvEntry;
+}
+
+export interface KvGetResponse {
+  found: boolean;
+  entry?: KvEntry;
+}
+
+export interface KvListResponse {
+  ok: boolean;
+  supported?: boolean;
+  entries: KvEntry[];
+}
+
+export interface KvDeleteRequest extends LeaseCredentials {
+  key: string;
+  owner_id?: PeerId | null;
+  expected_version?: number | null;
+}
+
+export interface KvDeleteResponse {
+  ok: boolean;
+  deleted: boolean;
 }

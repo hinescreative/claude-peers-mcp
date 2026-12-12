@@ -19,7 +19,9 @@
  *   GROK_PEER_ALLOWLIST      optional comma-separated to_id allowlist
  */
 
-import { formatSendResult, messageToolProperties, sendPeerMessage } from "./shared/message-contract.ts";
+import { BodyError, constantTimeTokenEqual, extractBearer, readLimitedJson } from "./shared/core.ts";
+import { formatSendResult, messageToolProperties, sendPeerMessage } from "./shared/peer-server.ts";
+import type { RegisterResponse } from "./shared/types.ts";
 
 const BROKER = (process.env.CLAUDE_PEERS_BROKER_URL ?? "http://100.108.57.10:7899").replace(/\/$/, "");
 const FLEET_TOKEN = process.env.CLAUDE_PEERS_TOKEN ?? "";
@@ -34,18 +36,25 @@ const ALLOWLIST = (process.env.GROK_PEER_ALLOWLIST ?? "")
   .map((s) => s.trim())
   .filter(Boolean);
 const SUMMARY_MAX = 96;
+const PROCESS_INSTANCE_ID = crypto.randomUUID();
 
-if (!PUBLIC_TOKEN) {
-  console.error("[grok-edge] FATAL: GROK_MCP_TOKEN is required");
-  process.exit(1);
+let myRole: "owner" | "legacy" | "unregistered" = "unregistered";
+let myLeaseId: string | null = null;
+
+function leaseCredentials(): { instance_id: string; lease_id: string } | Record<string, never> {
+  if (myRole === "owner" && myLeaseId) {
+    return { instance_id: PROCESS_INSTANCE_ID, lease_id: myLeaseId };
+  }
+  return {};
 }
-if (!FLEET_TOKEN) {
-  console.error("[grok-edge] FATAL: CLAUDE_PEERS_TOKEN is required");
-  process.exit(1);
-}
-if (!/^[a-zA-Z0-9_-]{3,64}$/.test(PEER_ID)) {
-  console.error("[grok-edge] FATAL: GROK_PEER_ID must match [a-zA-Z0-9_-]{3,64}");
-  process.exit(1);
+
+class BrokerHttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
 }
 
 async function broker(path: string, body: unknown): Promise<any> {
@@ -63,10 +72,10 @@ async function broker(path: string, body: unknown): Promise<any> {
   try {
     json = text ? JSON.parse(text) : {};
   } catch {
-    throw new Error(`broker ${path} returned non-json (${res.status}): ${text.slice(0, 200)}`);
+    throw new BrokerHttpError(res.status, `broker ${path} returned non-json (${res.status}): ${text.slice(0, 200)}`);
   }
   if (!res.ok) {
-    throw new Error(`broker ${path} ${res.status}: ${json.error ?? text.slice(0, 200)}`);
+    throw new BrokerHttpError(res.status, `broker ${path} ${res.status}: ${json.error ?? text.slice(0, 200)}`);
   }
   return json;
 }
@@ -77,8 +86,11 @@ function seatSummary(): string {
 }
 
 async function registerSeat(): Promise<void> {
-  await broker("/register", {
+  const reg = (await broker("/register", {
     requested_id: PEER_ID,
+    instance_id: PROCESS_INSTANCE_ID,
+    ...(myLeaseId ? { lease_id: myLeaseId } : {}),
+    payload_version: 2,
     nickname: PEER_NICK,
     pid: process.pid,
     cwd: process.cwd(),
@@ -88,11 +100,41 @@ async function registerSeat(): Promise<void> {
     summary: seatSummary(),
     tier: "infrastructure",
     runtime: "hosted",
-  });
+  })) as RegisterResponse;
+  if (reg.role === "owner" && reg.lease_id) {
+    myRole = "owner";
+    myLeaseId = reg.lease_id;
+  } else {
+    myRole = "legacy";
+    myLeaseId = null;
+  }
 }
 
-async function heartbeat(): Promise<void> {
-  await broker("/heartbeat", { id: PEER_ID });
+async function ensureHeartbeat(): Promise<void> {
+  if (myRole === "unregistered") {
+    myLeaseId = null;
+    await registerSeat();
+    return;
+  }
+  try {
+    const hb = await broker("/heartbeat", {
+      id: PEER_ID,
+      ...leaseCredentials(),
+    });
+    if (hb?.found === false || hb?.owner === false) {
+      myRole = "unregistered";
+      myLeaseId = null;
+      await registerSeat();
+    }
+  } catch (e) {
+    if (e instanceof BrokerHttpError && e.status === 409) {
+      myRole = "unregistered";
+      myLeaseId = null;
+      await registerSeat();
+      return;
+    }
+    throw e;
+  }
 }
 
 function clipSummary(s: string, max = SUMMARY_MAX): string {
@@ -111,7 +153,6 @@ function ageSeconds(iso: string | undefined): number | null {
 function classifyPeer(p: { id: string; nickname?: string; machine?: string }): string {
   const id = p.id || "";
   const nick = (p.nickname || "").toLowerCase();
-  // Only dedicated Grok Bot MCP edges — not Claude seats nicknamed Grok/GrokLead.
   if (id === "grok-chat" || id.startsWith("grok_bot_")) return "grok";
   if (id.startsWith("codex-") || nick === "codex-local" || nick.includes("codex")) return "codex";
   if (id.startsWith("cortext-") || (p.machine || "") === "cortext") return "cortext";
@@ -269,10 +310,10 @@ async function callTool(name: string, args: Record<string, unknown> | undefined)
       );
     }
 
-    rows.sort((a, b) => {
-      const kr = kindRank(a.kind) - kindRank(b.kind);
+    rows.sort((x, y) => {
+      const kr = kindRank(x.kind) - kindRank(y.kind);
       if (kr !== 0) return kr;
-      return (a.nickname || a.id).localeCompare(b.nickname || b.id);
+      return (x.nickname || x.id).localeCompare(y.nickname || y.id);
     });
 
     let collapsed = 0;
@@ -340,11 +381,16 @@ async function callTool(name: string, args: Record<string, unknown> | undefined)
     if (ALLOWLIST.length && !ALLOWLIST.includes(to_id)) {
       return textResult(`to_id ${to_id} is not on GROK_PEER_ALLOWLIST`, true);
     }
-    const sent = await sendPeerMessage(broker, {
-      from_id: PEER_ID,
-      to_id,
-      text: message,
-    }, a);
+    const sent = await sendPeerMessage(
+      broker,
+      {
+        from_id: PEER_ID,
+        to_id,
+        text: message,
+        ...leaseCredentials(),
+      },
+      a,
+    );
     if (!sent?.ok) {
       return textResult(sent?.error ?? "send failed", true);
     }
@@ -353,8 +399,20 @@ async function callTool(name: string, args: Record<string, unknown> | undefined)
   }
 
   if (name === "check_messages") {
-    const polled = await broker("/poll-messages", { id: PEER_ID });
-    const messages = Array.isArray(polled?.messages) ? polled.messages : [];
+    let messages: any[] = [];
+    if (myRole === "owner" && myLeaseId) {
+      const claimed = await broker("/claim-messages", { id: PEER_ID, ...leaseCredentials() });
+      messages = Array.isArray(claimed?.messages) ? claimed.messages : [];
+      if (messages.length > 0) {
+        const ids = messages.map((m) => m.id).filter((id) => Number.isSafeInteger(id) && id > 0);
+        if (ids.length > 0) {
+          await broker("/ack-messages", { id: PEER_ID, message_ids: ids, ...leaseCredentials() });
+        }
+      }
+    } else {
+      const polled = await broker("/poll-messages", { id: PEER_ID });
+      messages = Array.isArray(polled?.messages) ? polled.messages : [];
+    }
     return textResult(JSON.stringify({ count: messages.length, messages }, null, 2));
   }
 
@@ -368,10 +426,23 @@ function unauthorized() {
   });
 }
 
-function checkPublicAuth(req: Request): boolean {
-  const auth = req.headers.get("Authorization") ?? "";
+export function checkPublicAuth(req: Request, expectedToken = PUBLIC_TOKEN): boolean {
+  const bearer = extractBearer(req.headers.get("Authorization"));
   const headerTok = req.headers.get("X-Api-Key") ?? "";
-  return auth === `Bearer ${PUBLIC_TOKEN}` || headerTok === PUBLIC_TOKEN;
+  return (
+    (bearer !== null && constantTimeTokenEqual(bearer, expectedToken)) ||
+    constantTimeTokenEqual(headerTok, expectedToken)
+  );
+}
+
+export function publicHealthPayload() {
+  return {
+    status: "ok",
+    peer_id: PEER_ID,
+    nickname: PEER_NICK,
+    tools: TOOLS.map((t) => t.name),
+    version: "0.3.0",
+  };
 }
 
 function rpcResult(id: unknown, result: unknown) {
@@ -391,7 +462,7 @@ async function handleRpc(msg: any) {
     return rpcResult(id, {
       protocolVersion: params?.protocolVersion ?? "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "grok-peers-edge", version: "0.2.0" },
+      serverInfo: { name: "grok-peers-edge", version: "0.3.0" },
     });
   }
   if (method === "notifications/initialized" || method === "notifications/cancelled") {
@@ -413,56 +484,86 @@ async function handleRpc(msg: any) {
   return rpcError(id, -32601, `method not found: ${method}`);
 }
 
-await registerSeat();
-await heartbeat();
-setInterval(() => {
-  heartbeat().catch((e) => console.error("[grok-edge] heartbeat", e));
-}, 15_000);
+export async function start(): Promise<void> {
+  if (!PUBLIC_TOKEN) {
+    console.error("[grok-edge] FATAL: GROK_MCP_TOKEN is required");
+    process.exit(1);
+  }
+  if (!FLEET_TOKEN) {
+    console.error("[grok-edge] FATAL: CLAUDE_PEERS_TOKEN is required");
+    process.exit(1);
+  }
+  if (!/^[a-zA-Z0-9_-]{3,64}$/.test(PEER_ID)) {
+    console.error("[grok-edge] FATAL: GROK_PEER_ID must match [a-zA-Z0-9_-]{3,64}");
+    process.exit(1);
+  }
 
-Bun.serve({
-  port: PORT,
-  hostname: HOST,
-  async fetch(req) {
-    const url = new URL(req.url);
-    if (req.method === "GET" && (url.pathname === "/health" || url.pathname === "/")) {
-      return Response.json({
-        status: "ok",
-        peer_id: PEER_ID,
-        nickname: PEER_NICK,
-        broker: BROKER,
-        tools: TOOLS.map((t) => t.name),
-        version: "0.2.0",
-      });
-    }
+  await registerSeat();
+  await ensureHeartbeat();
+  const hbIntervalMs = Math.max(
+    50,
+    parseInt(process.env.GROK_EDGE_HEARTBEAT_INTERVAL_MS ?? "15000", 10) || 15_000,
+  );
+  const timer = setInterval(() => {
+    ensureHeartbeat().catch((e) => console.error("[grok-edge] heartbeat", e));
+  }, hbIntervalMs);
 
-    if (url.pathname !== "/mcp" && url.pathname !== "/") {
-      return new Response("not found", { status: 404 });
-    }
-    if (req.method !== "POST") {
-      return new Response("POST JSON-RPC to /mcp", { status: 405 });
-    }
-    if (!checkPublicAuth(req)) return unauthorized();
-
-    let body: any;
-    try {
-      body = await req.json();
-    } catch {
-      return Response.json(rpcError(null, -32700, "parse error"), { status: 400 });
-    }
-
-    if (Array.isArray(body)) {
-      const out = [];
-      for (const item of body) {
-        const r = await handleRpc(item);
-        if (r) out.push(r);
+  const server = Bun.serve({
+    port: PORT,
+    hostname: HOST,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (req.method === "GET" && (url.pathname === "/health" || url.pathname === "/")) {
+        return Response.json(publicHealthPayload());
       }
-      return Response.json(out);
-    }
 
-    const r = await handleRpc(body);
-    if (!r) return new Response(null, { status: 202 });
-    return Response.json(r);
-  },
-});
+      if (url.pathname !== "/mcp" && url.pathname !== "/") {
+        return new Response("not found", { status: 404 });
+      }
+      if (req.method !== "POST") {
+        return new Response("POST JSON-RPC to /mcp", { status: 405 });
+      }
+      if (!checkPublicAuth(req)) return unauthorized();
 
-console.error(`[grok-edge] ${HOST}:${PORT} → ${BROKER} as ${PEER_ID} (${PEER_NICK})`);
+      let body: any;
+      try {
+        body = await readLimitedJson(req);
+      } catch (e) {
+        if (e instanceof BodyError && e.status === 413) {
+          return Response.json(rpcError(null, -32600, e.message), { status: 413 });
+        }
+        return Response.json(rpcError(null, -32700, "parse error"), { status: 400 });
+      }
+
+      if (Array.isArray(body)) {
+        const out = [];
+        for (const item of body) {
+          const r = await handleRpc(item);
+          if (r) out.push(r);
+        }
+        return Response.json(out);
+      }
+
+      const r = await handleRpc(body);
+      if (!r) return new Response(null, { status: 202 });
+      return Response.json(r);
+    },
+  });
+
+  const shutdown = () => {
+    clearInterval(timer);
+    server.stop(true);
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
+  console.error(`[grok-edge] ${HOST}:${PORT} → ${BROKER} as ${PEER_ID} (${PEER_NICK})`);
+}
+
+if (import.meta.main) {
+  start().catch((e) => {
+    console.error(`[grok-edge] fatal: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(1);
+  });
+}

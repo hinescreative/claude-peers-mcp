@@ -32,17 +32,23 @@
         "broker.nickname.test.ts",
         "broker.process-table.test.ts",
         "butler-inbox-edge.test.ts",
+        "cto-hardening.test.ts",
         "duet-edge.test.ts",
         "pins.test.ts",
         "server.delivery-protocol.integration.test.ts",
+        "v05-mission-control.test.ts",
         "wake.test.ts"
       ]
     },
     {
       "path": "broker.ts",
       "kind": "source",
-      "purpose": "The broker, an HTTP daemon with a SQLite store that tracks peers and holds and delivers messages.",
-      "sensitivity": "standard"
+      "purpose": "The broker, an HTTP + SSE daemon with a SQLite store (plus broker/db.ts and broker/handlers.ts) that tracks peers, routes messages, pub/sub channels, and ephemeral blackboard KV.",
+      "sensitivity": "standard",
+      "group": [
+        "broker.ts",
+        "broker"
+      ]
     },
     {
       "path": "dashboard",

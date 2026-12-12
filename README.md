@@ -114,9 +114,27 @@ Start Claude Code normally. The MCP server connects to the broker automatically.
 | Tool | Description |
 |------|-------------|
 | `list_peers` | Discover other instances. Scopes: `fleet` (all machines), `machine` (same host), `directory` (same cwd), `repo` (same git root) |
-| `send_message` | Send a message to another instance by peer ID. Arrives instantly via channel push |
+| `send_message` | Send a message to another instance by peer ID or unique nickname (`assistant` / `@assistant`). Arrives instantly via channel push or long-poll |
+| `broadcast` | Fan out a message to all matching peers in a scope (`fleet`, `machine`, `directory`, `repo`), optionally filtered by `runtime` or `active_only` |
+| `wait_for_reply` | Block until a peer replies to a given `message_id` (or until `timeout_ms` expires) |
+| `get_thread` | Retrieve the full chronological conversation thread containing a `message_id` |
 | `set_summary` | Set a 1-2 sentence summary of current work, visible to other peers |
-| `check_messages` | Manually check for messages (fallback when channels aren't enabled) |
+| `set_state` | Set or clear peer `blocked_on` state (e.g. awaiting review or CI) |
+| `check_messages` | Manually check/claim unread messages from the inbox |
+| `ack_message` | Explicitly acknowledge a claimed message by `message_id` |
+| `message_status` | Check delivery state (`queued`, `claimed`, `delivered`, `dead_lettered`) of a sent message |
+| `subscribe_channel` | Subscribe this peer to a topic pub/sub `#channel` (e.g. `deploy`, `alerts`, `ci`) |
+| `unsubscribe_channel` | Unsubscribe this peer from a topic `#channel` |
+| `publish_channel` | Publish a message to all active subscribers of a topic `#channel` |
+| `list_channels` | List active topic channels, subscribers, and message counts |
+| `blackboard_set` | Write an **ephemeral** coordination key/signal or short TTL mutex (`if_absent=true` + `ttl_seconds`) to the Fleet Blackboard |
+| `blackboard_get` / `blackboard_list` / `blackboard_delete` | Read, list by prefix, or release ephemeral Fleet Blackboard entries |
+
+> **Architecture boundaries (v0.5.0):**
+> - **Ephemeral Blackboard only:** The Fleet Blackboard KV store is strictly for short-lived coordination signals, handoff pointers, and brief TTL mutexes — never persistent memory (use Git / `tsearch` for durable memory).
+> - **Git worktrees + PRs first:** When multiple agents work in the same repository, use git worktrees + PRs as the primary concurrency model rather than heavy manual repo locking.
+> - **Peers Mission Control (`dashboard-server.ts`):** Standalone real-time SSE operator console (live constellation + SVG traffic arcs, Comms & Threads, Channels & Blackboard, Ops sparklines, Broadcast, DLQ, Peer Inspector, `Ctrl+K` Command Palette), kept separate from T3 Mission Control.
+> - **CLI v0.5 commands (`--json` supported):** `bun cli.ts stream`, `channels`, `publish <channel> <msg>`, `kv <list|get|set|del>`.
 
 ## Codex peer
 

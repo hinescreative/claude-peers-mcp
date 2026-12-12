@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Mailbox } from "./butler-inbox-edge";
 import {
@@ -12,8 +13,14 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const c of cleanups.splice(0)) await c(); });
 
 function tempDir(prefix: string) {
-  const dir = mkdtempSync(join(import.meta.dir, prefix));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    } catch {
+      // Windows may keep SQLite WAL handles open briefly until GC
+    }
+  });
   return dir;
 }
 
@@ -216,7 +223,13 @@ test("broker failures: 4xx text is passed on, an outage is a plain 502", async (
 test("config: required values, secret length, allowlist ids", () => {
   const base = { CLAUDE_PEERS_BROKER_URL: "http://127.0.0.1:1", CLAUDE_PEERS_TOKEN: "t", DUET_EDGE_SECRET: SECRET, HOME: "/tmp/h" };
   const c = configFromEnv({ ...base, DUET_PEER_ALLOWLIST: " a-seat, b_seat ,," });
-  expect(c).toMatchObject({ peerId: "duet", host: "127.0.0.1", port: 8805, allowlist: ["a-seat", "b_seat"], state: "/tmp/h/.local/state/duet-edge" });
+  expect(c).toMatchObject({
+    peerId: "duet",
+    host: "127.0.0.1",
+    port: 8805,
+    allowlist: ["a-seat", "b_seat"],
+    state: join("/tmp/h", ".local", "state", "duet-edge"),
+  });
   expect(() => configFromEnv({ ...base, CLAUDE_PEERS_BROKER_URL: "" })).toThrow("CLAUDE_PEERS_BROKER_URL is required");
   expect(() => configFromEnv({ ...base, DUET_EDGE_SECRET: "short" })).toThrow("at least 32");
   expect(() => configFromEnv({ ...base, DUET_PEER_ALLOWLIST: "ok-seat,bad id" })).toThrow("not a peer id");
@@ -240,6 +253,7 @@ async function startBroker(tokensFile: string, dir: string) {
       CLAUDE_PEERS_TOKEN: "",
       CLAUDE_PEERS_TOKENS: "",
       CLAUDE_PEERS_TOKENS_FILE: tokensFile,
+      CLAUDE_PEERS_TOKEN_FILE_CHECK_MS: "50",
       CLAUDE_PEERS_REQUIRE_AUTH: "1",
       LEAD_WAKE_URL: "",
     },
@@ -299,7 +313,9 @@ test("end to end: the edge's own token, mail in and out, and revoking that token
 
   // Removing the edge's line from the tokens file cuts only the edge off.
   writeFileSync(tokens, "fake-fleet-token\n", { mode: 0o600 });
-  proc.kill("SIGHUP");
+  const future = new Date(Date.now() + 2000);
+  utimesSync(tokens, future, future);
+  if (process.platform !== "win32") proc.kill("SIGHUP");
   let refused = false;
   for (let i = 0; i < 80 && !refused; i++) {
     try { await duetCall("/capabilities", {}); await Bun.sleep(100); } catch (e) { refused = e instanceof BrokerError && e.status === 401; }
