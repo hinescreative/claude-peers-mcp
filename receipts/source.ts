@@ -186,35 +186,41 @@ export type RequestKey = Pick<
 export function resolveAnswer(db: Database, item: RequestKey, env: string) {
   const current = db
     .query(
-      `SELECT json_extract(a.payload_json,'$.text') AS text, a.message_id AS answer
+      `SELECT r.status, json_extract(a.payload_json,'$.text') AS text, a.message_id AS answer
     FROM ${messages} m JOIN ${runs} r ON m.run_id=r.run_id AND m.thread_id=r.thread_id
-    JOIN ${messages} a ON a.run_id=r.run_id AND a.thread_id=m.thread_id
+    LEFT JOIN ${messages} a ON a.run_id=r.run_id AND a.thread_id=m.thread_id
+      AND r.status='completed' AND a.message_id=(${answerQuery})
     WHERE m.message_id=? AND m.thread_id=? AND m.run_id=? AND m.role='user'
       AND coalesce(json_extract(m.payload_json,'$.linkedSender.threadId'),json_extract(m.payload_json,'$.senderThreadId'))=?
       AND coalesce(json_extract(m.payload_json,'$.linkedSender.environmentId'),?)=? AND json_extract(r.payload_json,'$.userMessageId')=m.message_id
       AND json_extract(m.payload_json,'$.creationSource')='mcp'
-      AND r.status='completed' AND a.message_id=(${answerQuery})`,
+      AND r.status IN ('completed','failed')`,
     )
     .get(
+      item.target,
+      item.run,
       item.message,
       item.target,
       item.run,
       item.source,
       env,
       item.from,
-      item.target,
-      item.run,
-    ) as { text: string; answer: string } | null;
+    ) as { status: string; text: string | null; answer: string | null } | null;
+  if (current?.status === "failed" && item.answer === undefined)
+    return { failed: true as const };
   if (
     !current?.text ||
     (item.answer !== undefined && current.answer !== item.answer)
   )
     throw Error("Result unavailable");
-  return current;
+  if (!current.answer) throw Error("Missing result ID");
+  return { text: current.text, answer: current.answer };
 }
 
 export function pickup(db: Database, item: Incoming, env: string) {
-  return resolveAnswer(db, item, env).text;
+  const result = resolveAnswer(db, item, env);
+  if (result.failed) throw Error("Result unavailable");
+  return result.text;
 }
 
 // Bounded cold start. Thereafter use rowid ranges and revisit unfinished rows by primary key.

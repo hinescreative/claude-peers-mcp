@@ -24,6 +24,29 @@ export function readerCommand(host: string, windows: boolean, arg?: string) {
   return [client, host, ...remote, ...tail];
 }
 
+// Only fixed diagnostic categories cross the process boundary into logs.
+export function readerFailure(text: string): string {
+  if (
+    /could not resolve hostname|name or service not known|getaddrinfo/i.test(
+      text,
+    )
+  )
+    return "name resolution";
+  if (/connection timed out|operation timed out/i.test(text))
+    return "connection timeout";
+  if (/no route to host|network is unreachable/i.test(text))
+    return "network unreachable";
+  if (/connection refused/i.test(text)) return "connection refused";
+  if (/host key verification failed/i.test(text)) return "host key rejected";
+  if (/permission denied|authentication failed/i.test(text))
+    return "access denied";
+  if (/database is locked|SQLITE_BUSY/i.test(text)) return "T3 database busy";
+  if (/no such (column|table)/i.test(text)) return "T3 schema mismatch";
+  if (/no such file|cannot find module|not found|ENOENT/i.test(text))
+    return "missing reader, runtime or T3 data";
+  return "";
+}
+
 export function route(env: string, local: string) {
   if (env === local) return { host: "local", windows: false };
   const config = JSON.parse(
@@ -58,7 +81,12 @@ export async function lookup(
     if (
       result.env !== key.env ||
       result.run !== key.run ||
-      result.message !== key.message ||
+      result.message !== key.message
+    )
+      throw Error("Wrong request");
+    if (result.failed === true && key.answer === undefined)
+      return { failed: true as const };
+    if (
       !result.answer ||
       (key.answer && key.answer !== result.answer) ||
       typeof result.text !== "string" ||

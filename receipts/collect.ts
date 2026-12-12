@@ -3,7 +3,7 @@ import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { ledger, publicReport, type Fleet } from "./ledger.ts";
 import { valid, type Snapshot } from "./source.ts";
-import { readerCommand } from "./transport.ts";
+import { readerCommand, readerFailure } from "./transport.ts";
 
 const root = join(homedir(), ".local", "state", "claude-peers");
 const report = join(root, "t3-receipts.json");
@@ -34,7 +34,7 @@ function start(host: string, handle?: unknown, once = false) {
   return Bun.spawn(cmd, {
     stdin: "ignore",
     stdout: "pipe",
-    stderr: "ignore",
+    stderr: handle ? ("ignore" as const) : ("pipe" as const),
   });
 }
 
@@ -45,43 +45,98 @@ function save() {
   renameSync(report + ".tmp", report);
 }
 
+// Never put raw stderr, tool output or command arguments in the journal.
+async function classify(stream: ReadableStream<Uint8Array> | undefined) {
+  if (!stream) return "";
+  let tail = "";
+  try {
+    for await (const part of stream) {
+      tail = (tail + new TextDecoder().decode(part)).slice(-4096);
+    }
+  } catch {
+    return "diagnostic-stream";
+  }
+  return readerFailure(tail);
+}
+
 async function watch(host: string, once: boolean) {
   let backoff = 15_000;
   do {
-    const proc = start(host, undefined, once);
-    let watchdog = setTimeout(() => proc.kill(), 45_000);
+    let reason = "spawn";
+    let exit: number | undefined;
     try {
-      let buf = "";
-      const decoder = new TextDecoder();
-      for await (const chunk of proc.stdout) {
-        buf += decoder.decode(chunk, { stream: true });
-        if (buf.length > 8 * 1024 * 1024) throw Error("Snapshot too large");
-        let pos: number;
-        while ((pos = buf.indexOf("\n")) !== -1) {
-          const line = buf.slice(0, pos);
-          buf = buf.slice(pos + 1);
-          const s: Snapshot = JSON.parse(line);
-          if (!valid(s.env) || !Number.isFinite(s.at))
-            throw Error("Invalid snapshot");
-          const prior = fleet.get(host);
-          if (!s.facts && prior?.env === s.env) s.facts = prior.facts;
-          if (!Array.isArray(s.facts)) throw Error("Incomplete snapshot");
-          const skew = Math.abs(s.at - Date.now()) > 60_000;
-          fleet.set(host, { ...s, at: Date.now(), skew });
-          backoff = 15_000;
-          if (once) return;
-          clearTimeout(watchdog);
-          watchdog = setTimeout(() => proc.kill(), 45_000);
+      const proc = start(host, undefined, once);
+      const diagnostic = classify(proc.stderr);
+      let expired = false;
+      const expire = () => {
+        expired = true;
+        proc.kill();
+      };
+      let watchdog = setTimeout(expire, 45_000);
+      try {
+        let buf = "";
+        let priorSkew = false;
+        let priorQueue = true;
+        const decoder = new TextDecoder();
+        reason = "connection closed";
+        for await (const chunk of proc.stdout) {
+          buf += decoder.decode(chunk, { stream: true });
+          if (buf.length > 8 * 1024 * 1024) {
+            reason = "snapshot too large";
+            break;
+          }
+          let pos: number;
+          while ((pos = buf.indexOf("\n")) !== -1) {
+            const line = buf.slice(0, pos);
+            buf = buf.slice(pos + 1);
+            reason = "malformed snapshot";
+            const s: Snapshot = JSON.parse(line);
+            if (!valid(s.env) || !Number.isFinite(s.at)) throw Error();
+            const prior = fleet.get(host);
+            if (!s.facts && prior?.env === s.env) s.facts = prior.facts;
+            if (!Array.isArray(s.facts)) {
+              reason = "missing initial facts";
+              throw Error();
+            }
+            const now = Date.now();
+            const skew = Math.abs(s.at - now) > 60_000;
+            if (!once && skew && !priorSkew)
+              console.error(
+                "T3 reader clock offset (seconds)",
+                host,
+                Math.round((s.at - now) / 1000),
+              );
+            if (!once && !s.recovery && priorQueue)
+              console.error("T3 reader recovery queue unavailable", host);
+            priorSkew = skew;
+            priorQueue = !!s.recovery;
+            fleet.set(host, { ...s, at: now, skew });
+            backoff = 15_000;
+            if (once) return;
+            clearTimeout(watchdog);
+            watchdog = setTimeout(expire, 45_000);
+            reason = "connection closed";
+          }
         }
+        if (buf && reason === "connection closed") reason = "partial snapshot";
+      } finally {
+        clearTimeout(watchdog);
+        if (proc.exitCode === null) proc.kill();
+        exit = await proc.exited;
+        const hint = await diagnostic;
+        if (expired) reason = "no snapshot for 45s";
+        else if (hint && reason === "connection closed") reason = hint;
       }
     } catch {
-      /* Never log raw tool output or credentials. */
-    } finally {
-      clearTimeout(watchdog);
-      proc.kill();
-      await proc.exited;
+      /* reason is always a fixed string */
     }
-    console.error("T3 reader unavailable:", host);
+    console.error(
+      "T3 reader unavailable",
+      host,
+      reason,
+      "exit",
+      exit ?? "unknown",
+    );
     if (!once) {
       await Bun.sleep(backoff);
       backoff = Math.min(300_000, backoff * 2);
