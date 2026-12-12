@@ -3,25 +3,22 @@ import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { ledger, publicReport, type Fleet } from "./ledger.ts";
 import { valid, type Snapshot } from "./source.ts";
+import { readerCommand } from "./transport.ts";
 
 const root = join(homedir(), ".local", "state", "claude-peers");
 const report = join(root, "t3-receipts.json");
 const hosts = (process.env.PEERS_T3_HOSTS ?? "local")
   .split(",")
   .map((v) => v.trim());
-const windows = new Set((process.env.PEERS_T3_WINDOWS ?? "").split(","));
+const windows = new Set(
+  (process.env.PEERS_T3_WINDOWS ?? "").split(",").map((v) => v.trim()),
+);
 if (
   hosts.some((h) => !/^\w[\w-]{0,48}$/.test(h)) ||
   hosts.length !== new Set(hosts).size
 )
   throw Error("Invalid hosts");
 
-const build = await Bun.build({
-  entrypoints: [join(import.meta.dir, "reader.ts")],
-  target: "bun",
-});
-if (!build.success || !build.outputs[0]) throw Error("Reader build failed");
-const code = await build.outputs[0].text();
 const fleet: Fleet = new Map();
 
 // Only trusted operator-configured aliases can select a destination. The command
@@ -33,18 +30,9 @@ function start(host: string, handle?: unknown, once = false) {
     : once
       ? ["once"]
       : [];
-  const cmd =
-    host === "local"
-      ? [process.execPath, "-", ...args]
-      : [
-          "fssh",
-          host,
-          windows.has(host) ? "bun" : ".bun/bin/bun",
-          "-",
-          ...args,
-        ];
+  const cmd = readerCommand(host, windows.has(host), args[0]);
   return Bun.spawn(cmd, {
-    stdin: new Blob([code]),
+    stdin: "ignore",
     stdout: "pipe",
     stderr: "ignore",
   });
@@ -58,6 +46,7 @@ function save() {
 }
 
 async function watch(host: string, once: boolean) {
+  let backoff = 15_000;
   do {
     const proc = start(host, undefined, once);
     let watchdog = setTimeout(() => proc.kill(), 45_000);
@@ -72,16 +61,14 @@ async function watch(host: string, once: boolean) {
           const line = buf.slice(0, pos);
           buf = buf.slice(pos + 1);
           const s: Snapshot = JSON.parse(line);
-          if (
-            !valid(s.env) ||
-            !Number.isFinite(s.at) ||
-            Math.abs(s.at - Date.now()) > 60_000
-          )
+          if (!valid(s.env) || !Number.isFinite(s.at))
             throw Error("Invalid snapshot");
           const prior = fleet.get(host);
           if (!s.facts && prior?.env === s.env) s.facts = prior.facts;
           if (!Array.isArray(s.facts)) throw Error("Incomplete snapshot");
-          fleet.set(host, s);
+          const skew = Math.abs(s.at - Date.now()) > 60_000;
+          fleet.set(host, { ...s, at: Date.now(), skew });
+          backoff = 15_000;
           if (once) return;
           clearTimeout(watchdog);
           watchdog = setTimeout(() => proc.kill(), 45_000);
@@ -95,7 +82,10 @@ async function watch(host: string, once: boolean) {
       await proc.exited;
     }
     console.error("T3 reader unavailable:", host);
-    if (!once) await Bun.sleep(30_000);
+    if (!once) {
+      await Bun.sleep(backoff);
+      backoff = Math.min(300_000, backoff * 2);
+    }
   } while (!once);
 }
 
@@ -114,9 +104,18 @@ if (command === "watch") {
       throw Error("No exact, available receipt");
     const proc = start(item.toHost, { ...item.handle, env: item.env });
     const timer = setTimeout(() => proc.kill(), 20_000);
-    const answer = await new Response(proc.stdout).text();
+    const payload = await new Response(proc.stdout).text();
     clearTimeout(timer);
-    if ((await proc.exited) || !answer) throw Error("Could not verify answer");
-    console.log(JSON.stringify({ id, answer }));
+    if ((await proc.exited) || !payload) throw Error("Could not verify answer");
+    const r = JSON.parse(payload);
+    if (
+      r.env !== item.env ||
+      r.run !== item.run ||
+      r.message !== item.handle.message ||
+      r.answer !== item.handle.answer ||
+      !r.text
+    )
+      throw Error("Mismatched answer");
+    console.log(JSON.stringify({ id, answer: r.text }));
   }
 } else throw Error("Expected watch, list or pickup <id>");
