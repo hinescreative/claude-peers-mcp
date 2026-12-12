@@ -61,9 +61,7 @@ export function stage(db: Database, snapshot: Snapshot, enabledAt: number) {
       waits.some(
         (c) =>
           c.output ||
-          ["failed", "interrupted", "rolled_back", "cancelled"].includes(
-            c.status ?? "",
-          ),
+          ["interrupted", "rolled_back", "cancelled"].includes(c.status ?? ""),
       )
     )
       continue;
@@ -135,13 +133,23 @@ export async function nextReply(
     seen: string[];
   };
   if (key.from !== address.from || key.source !== address.source) return;
-  const { text, answer } = await fetchAnswer(key, address.from);
-  if (!text.trim() || !answer) return;
+  const result = await fetchAnswer(key, address.from);
+  const alreadyRead = !result.failed && seen.includes(result.answer);
+  if (!result.failed && (!result.text.trim() || !result.answer)) return;
   const updated = db.run(
     "UPDATE pending SET offered=? WHERE id=? AND active=1 AND offered IS NULL AND due=? AND request=?",
-    [seen.includes(answer) ? 0 : now, row.id, now + 90_000, row.request],
+    [alreadyRead ? 0 : now, row.id, now + 90_000, row.request],
   );
-  if (!updated.changes || seen.includes(answer)) return;
+  if (!updated.changes || alreadyRead) return;
+  if (result.failed)
+    return {
+      receipt: row.id,
+      environmentId: key.env,
+      threadId: key.target,
+      runId: key.run,
+      status: "failed" as const,
+    };
+  const { answer, text } = result;
   return {
     receipt: row.id,
     environmentId: key.env,

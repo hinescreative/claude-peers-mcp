@@ -4,6 +4,7 @@ import {
   toolFacts,
   scanner,
   pickup,
+  resolveAnswer,
   type Snapshot,
   type Send,
   type Incoming,
@@ -11,8 +12,21 @@ import {
 } from "./source.ts";
 import { ledger, publicReport, type Fleet } from "./ledger.ts";
 import { initQueue, stage, nextReply } from "./recovery.ts";
-import { readerCommand } from "./transport.ts";
+import { readerCommand, readerFailure } from "./transport.ts";
 import { isPublisher, managedEntry } from "../shared/t3.ts";
+
+test("reader logs expose only fixed failure categories", () => {
+  expect(
+    readerFailure("ssh: connect to host other port 22: Connection timed out"),
+  ).toBe("connection timeout");
+  expect(readerFailure("SQLITE_ERROR: no such column: privateField")).toBe(
+    "T3 schema mismatch",
+  );
+  expect(readerFailure("Bun error: Cannot find module /private/path")).toBe(
+    "missing reader, runtime or T3 data",
+  );
+  expect(readerFailure("private payload")).toBe("");
+});
 
 const now = Date.now(),
   iso = new Date(now).toISOString();
@@ -269,6 +283,34 @@ test("read-only scanner follows a running tool and linked request, recovers only
   ]) {
     expect(() => pickup(db, { ...arrival, ...patch }, "b")).toThrow();
   }
+  db.exec(
+    "PRAGMA query_only=OFF; UPDATE orchestration_v2_projection_runs SET status='failed'; PRAGMA query_only=ON",
+  );
+  const failed = { ...arrival, answer: undefined };
+  expect(resolveAnswer(db, failed, "b")).toEqual({ failed: true });
+  expect(() =>
+    resolveAnswer(db, { ...failed, source: "other" }, "b"),
+  ).toThrow();
+  expect(() => pickup(db, arrival, "b")).toThrow();
+  db.close();
+});
+
+test("a terminal failure is returned once, never with partial text or another thread's details", async () => {
+  const db = initQueue(new Database(":memory:"));
+  stage(
+    db,
+    { at: now, env: "a", facts: [sent, { ...check, status: "failed" }] },
+    now - 5000,
+  );
+  const failed = async () => ({ failed: true as const });
+  const addr = { source: sent.source, from: "a" };
+  expect(
+    await nextReply(db, { ...addr, source: "wrong" }, failed, now + 65000),
+  ).toBeUndefined();
+  const reply = await nextReply(db, addr, failed, now + 65000);
+  expect(reply).toMatchObject({ status: "failed", runId: sent.run });
+  expect(reply).not.toHaveProperty("text");
+  expect(await nextReply(db, addr, failed, now + 200000)).toBeUndefined();
   db.close();
 });
 
