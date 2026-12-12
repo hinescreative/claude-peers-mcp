@@ -302,7 +302,7 @@ describe("claude-peers v0.5.0 Mission Control & Fleet Nervous System", () => {
     expect(sse.res.headers.get("content-type")).toContain("text/event-stream");
 
     const hello = await sse.waitFor((e) => e.event === "hello");
-    expect(hello.data.version).toBe("0.5.0");
+    expect(hello.data.version).toBe("0.6.0");
 
     const regA = await broker.post(
       "/register",

@@ -1185,7 +1185,7 @@ describe("Wave 2 v0.4.0 features", () => {
     });
     expect(metRes.status).toBe(200);
     const met = (await metRes.json()) as any;
-    expect(met.version).toBe("0.5.0");
+    expect(met.version).toBe("0.6.0");
     expect(met.peers).toBe(2);
     expect(met.active_leases).toBe(2);
     expect(met.unread_messages).toBe(0);

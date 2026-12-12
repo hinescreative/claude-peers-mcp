@@ -1,5 +1,6 @@
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { fileURLToPath } from "node:url";
+import { threadAddress } from "./t3.ts";
 import {
   formatContext,
   parentProcessChanged as checkParentProcessChanged,
@@ -1016,6 +1017,24 @@ export async function handlePeerTool(
   rt: PeerRuntime,
   hooks: PeerToolHooks = {},
 ): Promise<ToolResult> {
+  if (name==="check_messages" && rt.state.id && rt.state.role!=="standby") {
+    const address=threadAddress();
+    if (address) {
+      const extra=rt.brokerFetch<{receipts:unknown[]}>("/t3-inbox",address,1200).catch(()=>null);
+      const result=await handlePeerToolCore(name,args,rt,hooks);
+      const inbox=await extra;
+      if (inbox?.receipts?.length) {
+        result.content.push({type:"text", text:"Native T3 activity (metadata only, no Peers ack). An available result may already have been seen. Read the exact run with t3_thread_read as needed. Do not resend the request.\n"+JSON.stringify(inbox.receipts)});
+      }
+      return result;
+    }
+  }
+  return handlePeerToolCore(name,args,rt,hooks);
+}
+
+async function handlePeerToolCore(
+  name:string, args:Record<string, unknown>|undefined, rt:PeerRuntime, hooks:PeerToolHooks
+):Promise<ToolResult> {
   const { state, brokerFetch, leaseCredentials, canMutateBroker } = rt;
   const input = args ?? {};
 

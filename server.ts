@@ -10,6 +10,7 @@
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { isPublisher } from "./shared/t3.ts";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -150,14 +151,15 @@ function removeBufferedMessages(messageIds: number[]): void {
 
 // --- MCP Server ---
 
+const publisher = await isPublisher(BROKER_URL, !!process.env.CLAUDE_PEERS_BROKER_URL);
 const mcp = new Server(
-  { name: "claude-peers", version: "0.5.0" },
+  { name: "claude-peers", version: "0.6.0" },
   {
     capabilities: {
-      ...(CHANNEL_DISABLED ? {} : { experimental: { "claude/channel": {} } }),
+      ...(CHANNEL_DISABLED || !publisher ? {} : { experimental: { "claude/channel": {} } }),
       tools: {},
     },
-    instructions: `You are connected to the claude-peers network. Other Claude Code instances across the fleet can see you and send you messages.
+    instructions: !publisher ? undefined : `You are connected to the claude-peers network. Other Claude Code instances across the fleet can see you and send you messages.
 
 When you receive a channel or peer-message, call ack_message with message_ids: [id] after reading it. For kind=request, reply using send_message with kind=reply and reply_to_id set to that message_id. Replies and notifications do not request another answer. Legacy messages without kind can be answered with the legacy send_message fields.
 
@@ -196,7 +198,7 @@ const TOOLS = buildPeerTools({
     "Acknowledge application-level receipt of message IDs after you have read their channel notification or check_messages output. Unacknowledged messages remain recoverable and may be redelivered.",
 });
 
-mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: publisher ? TOOLS : [] }));
 
 mcp.setRequestHandler(CallToolRequestSchema, async (req) =>
   handlePeerTool(req.params.name, req.params.arguments as Record<string, unknown> | undefined, rt, {
@@ -562,6 +564,7 @@ async function main() {
   await mcp.connect(new StdioServerTransport());
   rt.log("MCP connected");
   rt.installShutdownHooks(mcp);
+  if (!publisher) return;
 
   bringUpBroker().catch((e) => {
     rt.log(`Broker bring-up crashed (non-fatal): ${e instanceof Error ? e.message : String(e)}`);

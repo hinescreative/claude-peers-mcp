@@ -12,6 +12,7 @@ import { readFileSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { createBrokerDb } from "./broker/db.ts";
+import { readReport, inbox } from "./receipts/report.ts";
 import { createBrokerHandlers, HttpError } from "./broker/handlers.ts";
 import {
   BodyError,
@@ -346,7 +347,7 @@ class EventHub {
 
 // --- Daemon Configuration & Server ---
 
-const BROKER_VERSION = "0.5.0";
+const BROKER_VERSION = "0.6.0";
 const STARTED_AT = Date.now();
 const LOCAL_HOSTNAME = hostname();
 
@@ -507,6 +508,15 @@ const server = Bun.serve({
             channels: true,
             blackboard: true,
           });
+        case "/t3-inbox": {
+          if (typeof body.from !== "string" || typeof body.source !== "string")
+            return Response.json({ error:"missing T3 address" }, {status:400});
+          try {
+            return Response.json({ receipts:inbox(await readReport(),body.from,body.source) });
+          } catch {
+            return Response.json({ error:"T3 observer unavailable" }, {status:503});
+          }
+        }
         case "/register":
           return Response.json(handlers.handleRegister(body as unknown as RegisterRequest));
         case "/heartbeat":

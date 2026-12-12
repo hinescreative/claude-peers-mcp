@@ -10,10 +10,11 @@ export function loadRoutes(text) {
   const data = JSON.parse(text);
   const table = data.routes ?? data;
   if (!table || typeof table !== "object" || Array.isArray(table)) throw Error("routes file must be an object");
-  const routes = {};
+  /** @type {Record<string, {threadId: string, title: string}>} */
+  const routes = Object.create(null);
   for (const [id, route] of Object.entries(table)) {
     if (!PEER_ID.test(id)) throw Error(`bad peer id in routes: ${id}`);
-    if (!route || !THREAD_ID.test(route.threadId ?? "")) throw Error(`bad thread id for ${id}`);
+    if (!route || !(THREAD_ID.test(route.threadId ?? "") || /^mcp:launch:[a-f0-9]{64}$/.test(route.threadId ?? ""))) throw Error(`bad thread id for ${id}`);
     routes[id] = { threadId: route.threadId, title: typeof route.title === "string" ? route.title : "" };
   }
   return routes;
@@ -69,7 +70,12 @@ export function matchWorktree(threads, cwd) {
   return matches.length === 1 ? matches[0].id : null;
 }
 
+/**
+ * @param {{routes: Record<string,{threadId:string}>, to_id?:string, message?:string, from_id?:string, kind?:string, cwd?:string, threads?:Array<object>, message_id?:number|string}} input
+ * @returns {{error?:string, threadId?:string, text?:string, commandId?:string}}
+ */
 export function planWake({ routes, to_id, message, from_id, kind, cwd, threads, message_id }) {
+  if (kind !== undefined && kind !== "request") return { error: "only requests can wake a thread" };
   if (!PEER_ID.test(to_id ?? "")) return { error: "to_id must match [a-zA-Z0-9_-]{3,64}" };
   const broker = message_id !== undefined && message_id !== null && message_id !== "";
   const body = String(message ?? "").trim();

@@ -260,12 +260,68 @@ if (typeof document !== "undefined") {
     }
   }
 
+  let report;
+  function renderReceipts() {
+    const list = $("receipt-list"), health = $("receipt-health"), note = $("receipt-note");
+    if (!report) {
+      health.textContent = "Unavailable";
+      note.textContent = "No fresh observer data. Native T3 messaging is independent.";
+      list.replaceChildren();
+      return;
+    }
+    const stale = report.hosts.filter(h => !h.seen || Date.now() - h.seen > 60000);
+    health.textContent = (report.hosts.length - stale.length) + "/" + report.hosts.length + " readers";
+    const filter = $("receipt-filter").value, term = norm($("receipt-search").value);
+    const rows = report.receipts.filter(r =>
+      (filter === "all" || filter === r.state ||
+        (filter === "attention" && ["failed", "timed_out", "unconfirmed"].includes(r.state))) &&
+      [r.host, r.toHost, r.source, r.target, r.id, r.run].some(v => norm(v).includes(term)));
+    note.textContent = (stale.length ? "Stale readers · " + stale.map(h=>h.host).join(", ") + ". " : "") +
+      rows.length + " shown · Up to 24 hours. Available means a result exists in T3. Opening a thread won’t wake it.";
+    const labels = {
+      received:["Verified read","lime"], available:["Available","cyan"], failed:["Failed","crimson"],
+      timed_out:["Wait timed out","amber"], unconfirmed:["Unconfirmed","amber"],
+      running:["In progress","cyan"], sent:["Sent","cyan"], waiting:["Waiting","cyan"],
+    };
+    function link(host, env, thread, action) {
+      const short = thread.replace(/^mcp:(launch:)?/, "").slice(0,8);
+      return el("a", {href:"t3-thread://v2/" + encodeURIComponent(env) + "/" + encodeURIComponent(thread).replace(/%3A/g,":"),
+        title:thread, text:(host || "unknown") + " / " + short, "aria-label":action+" "+thread});
+    }
+    if (list.contains(document.activeElement)) return;
+    list.replaceChildren(...rows.map(r => {
+      const [label,color] = labels[r.state] || labels.unconfirmed;
+      const details = [r.delivery, r.status, r.waits + (r.waits === 1 ? " wait" : " waits")];
+      if (r.timeout) details.push("timeout recorded");
+      return el("div", {className:"receipt-row"}, [
+        el("strong",{className:"accent-"+color, text:label}),
+        el("div", {className:"receipt-route"}, [
+          link(r.host,r.from,r.source,"Open requester"), " → ", link(r.toHost,r.env,r.target,"Open target"),
+          el("small",{text:details.join(" · ")}),
+        ]),
+        el("div", {}, [el("time", {title:new Date(r.at).toLocaleString(),text:fmtAge(r.at)+" ago"}),
+          el("small",{text:r.id, title:r.run})]),
+      ]);
+    }));
+    if (!rows.length) list.append(el("div",{className:"empty-state",text:"No matching requests."}));
+  }
+
+  async function refreshReceipts() {
+    if (state.view !== "receipts") return;
+    report = await apiGet("/api/t3-receipts").catch(()=>null);
+    renderReceipts();
+  }
+
   function switchView(view) {
     state.view = view;
+    if (view === "receipts") void refreshReceipts();
     document.querySelectorAll(".tab").forEach((btn) => {
       const active = btn.dataset.view === view;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-selected", active ? "true" : "false");
+      if (active && btn.parentNode.scrollWidth > btn.parentNode.clientWidth) {
+        btn.parentNode.scrollLeft = btn.offsetLeft - btn.parentNode.offsetLeft;
+      }
     });
     document.querySelectorAll(".view").forEach((sec) => {
       sec.classList.toggle("active", sec.dataset.view === view);
@@ -1035,6 +1091,7 @@ if (typeof document !== "undefined") {
       { label: "View: Comms & Threads", sub: "Key 2", run: () => switchView("comms") },
       { label: "View: Channels & Blackboard", sub: "Key 3", run: () => switchView("mesh") },
       { label: "View: Ops & Telemetry", sub: "Key 4", run: () => switchView("ops") },
+      { label: "View: T3 Replies", sub: "Key 5", run: () => switchView("receipts") },
       { label: "Filter: Blocked Peers", sub: "Topology", run: () => { switchView("topology"); setTopoFilter("blocked"); } },
       { label: "Action: Refresh Fleet Now", sub: "Key R", run: () => refreshAll() },
     ];
@@ -1569,6 +1626,7 @@ if (typeof document !== "undefined") {
       else if (e.key === "2") switchView("comms");
       else if (e.key === "3") switchView("mesh");
       else if (e.key === "4") switchView("ops");
+      else if (e.key === "5") switchView("receipts");
       else if (e.key.toLowerCase() === "r") refreshAll();
     });
 
@@ -1585,6 +1643,12 @@ if (typeof document !== "undefined") {
   }
 
   bindUi();
+  $("receipt-filter").addEventListener("change",renderReceipts);
+  $("receipt-search").addEventListener("input",renderReceipts);
+  $("btn-refresh").addEventListener("click",refreshReceipts);
+  if (location.hash === "#receipts") switchView("receipts");
+  window.addEventListener("hashchange",()=>{ if (location.hash === "#receipts") switchView("receipts"); });
+  setInterval(refreshReceipts,15000);
   connectSse();
   refreshAll();
   refreshTimer = setInterval(refreshAll, 5000);

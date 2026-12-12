@@ -399,6 +399,7 @@ async function startRealBrokerClient(pollIntervalMs = "60000") {
   const harness = await startClient(post, { CLAUDE_PEERS_POLL_INTERVAL_MS: pollIntervalMs });
   await harness.waitForRequest("/heartbeat");
   db = new Database(`${dir}/broker.db`);
+  db.run("PRAGMA busy_timeout=2500");
   const registration = harness.requestsFor("/register")[0]!.body;
   const recipient = registration.requested_id as string;
   await post("/register", {

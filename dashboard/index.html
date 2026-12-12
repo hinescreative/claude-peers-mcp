@@ -31,6 +31,7 @@
       <button class="tab" data-view="ops" role="tab" aria-selected="false">
         <span class="kbd">4</span> Ops &amp; Telemetry
       </button>
+      <button class="tab" data-view="receipts" role="tab" aria-selected="false"><span class="kbd">5</span> T3 Replies</button>
     </nav>
 
     <div class="topbar-actions">
@@ -96,6 +97,25 @@
           <button class="btn-tiny" id="btn-clear-ticker">Clear</button>
         </div>
         <div class="ticker-list" id="ticker-list"></div>
+      </section>
+    </section>
+
+    <section class="view" id="view-receipts" data-view="receipts">
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">T3 reply inbox <span class="muted-tag" id="receipt-health"></span></div>
+          <div class="panel-controls">
+            <input class="input-compact" id="receipt-search" type="search" placeholder="Host, thread or receipt" aria-label="Find a T3 request">
+            <select class="input-compact" id="receipt-filter" aria-label="Filter replies">
+              <option value="all">All requests</option>
+              <option value="available">Answer available</option>
+              <option value="attention">Needs attention</option>
+              <option value="received">Receipt verified</option>
+            </select>
+          </div>
+        </div>
+        <p class="receipt-note" id="receipt-note" role="status">Checking readers…</p>
+        <div id="receipt-list"></div>
       </section>
     </section>
 

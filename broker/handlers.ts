@@ -662,7 +662,8 @@ export function createBrokerHandlers({ dbCtx, waiters, wake, hasAdminTokens, emi
     const known = PEER_ID_RE.test(targetId);
     const live = Boolean(after && !peerIsStale(after) && after.runtime !== "poll");
     const wakeUrl = config.leadWakeUrl();
-    const wakeOutcome = !known ? "no-route" : live ? undefined : wakeUrl ? undefined : "unconfigured";
+    // Store replies and notifications for pickup. Only requests can start a T3 turn.
+    const wakeOutcome = kind !== "request" ? undefined : !known ? "no-route" : live ? undefined : wakeUrl ? undefined : "unconfigured";
 
     return {
       ok: true,
@@ -671,7 +672,7 @@ export function createBrokerHandlers({ dbCtx, waiters, wake, hasAdminTokens, emi
       kind,
       replyTo,
       wake: wakeOutcome,
-      forward: known && !live && Boolean(wakeUrl),
+      forward: kind === "request" && known && !live && Boolean(wakeUrl),
       wakeUrl,
       targetId,
       resolvedFrom,

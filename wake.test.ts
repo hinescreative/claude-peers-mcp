@@ -59,7 +59,9 @@ test("the parent-death predicate notices a new parent and ignores pid 1", () => 
 test("an explicit route may name the Assistant fork", () => {
   const fork = "mcp:3e3e7dbd-4ab2-454b-8ae2-cebf0a87193c:fork";
   const routes = loadRoutes(JSON.stringify({ routes: { "mac-assistant-claude-no-tty": { threadId: fork } } }));
-  expect(routes["mac-assistant-claude-no-tty"].threadId).toBe(fork);
+  expect(routes["mac-assistant-claude-no-tty"]?.threadId).toBe(fork);
+  const launched = "mcp:launch:" + "a".repeat(64);
+  expect(loadRoutes(JSON.stringify({lead:{threadId:launched}})).lead?.threadId).toBe(launched);
 });
 
 const probe = Bun.serve({ port: 0, fetch() { return new Response(""); } });
@@ -100,6 +102,7 @@ async function post(path: string, body: Record<string, unknown>) {
   if (path === "/send-message" && typeof body.to_id === "string" && /^[a-zA-Z0-9_-]{3,64}$/.test(body.to_id)) {
     const { Database } = await import("bun:sqlite");
     const db = new Database(DB);
+    db.run("PRAGMA busy_timeout=2500");
     db.run("INSERT OR IGNORE INTO peer_ids_seen (id, first_seen) VALUES (?, ?)", [body.to_id, new Date().toISOString()]);
     db.close();
   }
@@ -108,7 +111,7 @@ async function post(path: string, body: Record<string, unknown>) {
     headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
     body: JSON.stringify(body),
   });
-  return { status: res.status, json: await res.json() };
+  return { status: res.status, json: await res.json() as Record<string, any> };
 }
 
 function seat(id: string, extra: Record<string, unknown> = {}) {
@@ -151,6 +154,19 @@ test("a live seat with a socket is not forwarded", async () => {
   expect(sent.json.ok).toBe(true);
   expect(sent.json.wake).toBeUndefined();
   expect(wakes.length).toBe(before);
+});
+
+test("a notification or reply stays in mail without waking a sleeping thread", async () => {
+  const ask = await post("/send-message", { from_id:"sleepy-lead", to_id:"mac-live", text:"check", kind:"request" });
+  const before = wakes.length;
+  for (const body of [{kind:"notification"}, {kind:"reply",reply_to_id:ask.json.message_id}]) {
+    const sent = await post("/send-message", {from_id:"mac-live",to_id:"sleepy-lead", text:"done", ...body});
+    expect(sent.json.ok).toBe(true);
+    expect(sent.json.wake).toBeUndefined();
+    expect(planWake({routes:{},to_id:"sleepy-lead",message_id:123,kind:body.kind}).error).toContain("only requests");
+  }
+  expect(wakes.length).toBe(before);
+  expect((await post("/poll-messages", {id:"sleepy-lead"})).json.messages).toHaveLength(2);
 });
 
 test("a missing seat is forwarded", async () => {
@@ -317,7 +333,7 @@ test("an unset lead-wake url is unconfigured and does not call the edge", async 
       headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
       body: JSON.stringify({ from_id: "off-sender", to_id: "off-target", text: "z" }),
     });
-    const json = await res.json();
+    const json = await res.json() as Record<string, any>;
     expect(json.ok).toBe(true);
     expect(json.wake).toBe("unconfigured");
     expect(wakes.length).toBe(before);
@@ -464,7 +480,7 @@ test("the outbound bearer is the first tokens-file line when the env token is un
       headers: { "Content-Type": "application/json", Authorization: "Bearer file-token" },
       body: JSON.stringify({ from_id: "token-sender", to_id: "token-target", text: "tok" }),
     });
-    const json = await res.json();
+    const json = await res.json() as Record<string, any>;
     expect(json.wake).toBe("sent");
     expect(wakeAuth[before]).toBe("Bearer file-token");
   } finally {

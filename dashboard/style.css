@@ -130,6 +130,7 @@ body {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   background: rgba(15, 20, 30, 0.9);
@@ -646,6 +647,31 @@ body {
   font-size: 10px;
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
+}
+
+/* T3 replies */
+.receipt-row {
+  display:grid; grid-template-columns: 135px minmax(0,1fr) auto; gap:12px;
+  align-items:center; border-top:1px solid var(--border); padding:13px 16px;
+  font:12px/1.55 var(--mono); overflow-wrap:anywhere;
+}
+.receipt-row small {display:block; color:var(--text-dim); font-size:11px}
+.receipt-row a {color:var(--text); text-underline-offset:3px}
+.receipt-row a:hover {color:var(--cyan)}
+.receipt-note {margin:12px 16px; font:13px/1.5 var(--sans); color:var(--text-dim)}
+#receipt-filter {background:var(--bg-elev); color:var(--text)}
+#view-receipts .panel-controls {flex-wrap:wrap}
+@media(max-width:680px) {
+  body:has(#view-receipts.active) .ribbon {display:none}
+  .topbar {position:relative; gap:8px; padding:12px}
+  .topbar-actions {flex-wrap:wrap}
+  .tabs {width:100%; flex-wrap:nowrap; overflow-x:auto}
+  .tab {flex:none}
+  .tab .kbd {display:none}
+  .workspace {padding:12px}
+  .receipt-row {grid-template-columns:1fr auto; gap:5px}
+  .receipt-route {grid-column:1/-1; grid-row:2}
+  .receipt-row > div:last-child {text-align:right}
 }
 
 /* PANELS & SPLITS */
