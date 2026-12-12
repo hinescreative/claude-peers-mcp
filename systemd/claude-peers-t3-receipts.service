@@ -1,0 +1,17 @@
+[Unit]
+Description=Read-only T3 reply tracking for Peers
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/mcp-servers/claude-peers-mcp
+Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/claude-peers/receipts.env
+ExecStart=%h/.bun/bin/bun receipts/collect.ts watch
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target

@@ -4,6 +4,8 @@ _Originally created by [louislva](https://github.com/louislva/claude-peers-mcp).
 
 Fleet-wide peer discovery and messaging for Claude Code.
 
+[T3 reply tracking](docs/t3-receipts.md) follows native T3 sends and waits. Open **T3 Replies** in Mission Control to see available answers and failed runs. The observer never dispatches a message.
+
 Run Claude Code across multiple machines? `claude-peers` lets every instance find and talk to every other instance — across terminals, projects, and machines. Messages arrive instantly via [MCP channels](https://modelcontextprotocol.io).
 
 ```

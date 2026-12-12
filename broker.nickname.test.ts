@@ -28,7 +28,7 @@ async function post(path: string, body: Record<string, unknown>) {
     headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
     body: JSON.stringify(body),
   });
-  return { status: res.status, json: await res.json() };
+  return { status: res.status, json: await res.json() as Record<string, any> };
 }
 
 // Distinct pids: the broker treats same pid + machine as a re-registration.

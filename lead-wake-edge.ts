@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { dispatchToThread, readShell } from "./dispatch.mjs";
-import { loadRoutes, parseWakeText, planWake } from "./protocol.mjs";
+import { loadRoutes, parseWakeText, planWake, wakeCommandId } from "./protocol.mjs";
 import { BodyError, checkBearerHeader, readLimitedJson, userHome } from "./shared/core.ts";
 
 export const PEER_ID = "lead-wake";
@@ -146,13 +146,14 @@ export async function start() {
       threads,
       message_id: brokerWake ? input.message_id : undefined,
     });
-    if ("error" in planned && planned.error) {
+    if (planned.error) {
       return { ok: false as const, error: planned.error, retryable: false };
     }
     if (!auth) return { ok: false as const, error: "Mac T3 credential unavailable", retryable: false };
     const threadId = planned.threadId as string;
     const text = planned.text as string;
-    const commandId = planned.commandId as string | undefined;
+    // Retry the same T3 command even if we lose the response before saving the receipt.
+    const commandId = planned.commandId ?? (input.key ? wakeCommandId(input.key) : undefined);
     try {
       const sent = await dispatchToThread(auth, threadId, text, commandId);
       const result = {
@@ -197,7 +198,7 @@ export async function start() {
         to_id: parsed.to_id ?? undefined,
         message: parsed.message,
         from_id: message.from_id,
-        kind: parsed.kind ?? message.kind,
+        kind: message.kind === "request" ? parsed.kind ?? "request" : message.kind,
         key: `peers:${message.id}`,
       });
       if (!result.ok && result.retryable) continue;

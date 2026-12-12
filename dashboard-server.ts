@@ -7,6 +7,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { readReport } from "./receipts/report.ts";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, normalize, resolve, sep } from "node:path";
@@ -484,6 +485,16 @@ async function handleApi(
   url: URL,
   accessEmail: string | null,
 ) {
+  if (url.pathname === "/api/t3-receipts" && req.method === "GET") {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      sendJson(res, 200, await readReport());
+    } catch {
+      sendJson(res, 503, { error: "T3 observer unavailable" });
+    }
+    return;
+  }
+
   if (url.pathname === "/api/health") {
     sendJson(res, 200, {
       ok: true,

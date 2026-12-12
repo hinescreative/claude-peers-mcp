@@ -10,6 +10,7 @@
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { isPublisher } from "./shared/t3.ts";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { hostname } from "node:os";
@@ -49,11 +50,12 @@ const rt = createPeerRuntime({
   unregisterOnExit: false,
 });
 
+const publisher = await isPublisher(BROKER_URL, true);
 const mcp = new Server(
-  { name: "codex-peers", version: "0.5.0" },
+  { name: "codex-peers", version: "0.6.0" },
   {
     capabilities: { tools: {} },
-    instructions: `You are connected to the claude-peers network as a Codex peer.
+    instructions: !publisher ? undefined : `You are connected to the claude-peers network as a Codex peer.
 
 Use peer_status to see your own stable ID, list_peers to discover peers, check_messages to read incoming peer messages, ack_message to confirm receipt, send_message to reply (by ID or unique @nickname), broadcast to message a scope, subscribe_channel/publish_channel/list_channels for topic pub/sub, blackboard_set/get/list/delete for shared fleet KV & atomic locks, wait_for_reply to await an answer, get_thread to read conversation history, set_nickname to label yourself, set_context to publish context-window metadata, set_state to publish blocked status, message_status to inspect delivery/replies, and set_summary to keep your fleet status useful.
 
@@ -67,7 +69,7 @@ const TOOLS = buildPeerTools({
   ackDescription: "Acknowledge application-level receipt of message IDs returned by check_messages.",
 });
 
-mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: publisher ? TOOLS : [] }));
 mcp.setRequestHandler(CallToolRequestSchema, async (req) =>
   handlePeerTool(req.params.name, req.params.arguments as Record<string, unknown> | undefined, rt, {
     extraStatusFields: () => ({ name: CODEX_PEER_NAME }),
@@ -95,6 +97,7 @@ async function main() {
   await mcp.connect(new StdioServerTransport());
   rt.log("MCP connected");
   rt.installShutdownHooks(mcp);
+  if (!publisher) return;
 
   bringUpBroker().catch((e) => {
     rt.log(`Broker bring-up crashed (non-fatal): ${e instanceof Error ? e.message : String(e)}`);

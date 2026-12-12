@@ -48,7 +48,7 @@ test("doorbell: absent path, content-free POST, five-minute debounce across rest
     expect(calls).toBe(1);
     await ringDoorbell(mail, dir, now + 300_002, post, s => logs.push(s));
     expect(calls).toBe(2);
-    const fail = (async () => { calls++; throw new Error("secret URL must not reach logs"); }) as typeof fetch;
+    const fail = Object.assign(async () => { calls++; throw new Error("secret URL must not reach logs"); }, { preconnect: fetch.preconnect });
     await ringDoorbell(mail, dir, now + 600_002, fail, s => logs.push(s));
     await ringDoorbell(mail, dir, now + 600_003, fail, s => logs.push(s));
     expect(calls).toBe(3);
