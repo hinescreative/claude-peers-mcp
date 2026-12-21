@@ -11,6 +11,7 @@
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { isPublisher } from "./shared/t3.ts";
+import { resolveServerPin } from "./shared/pins.ts";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -28,7 +29,6 @@ import {
   loadClaudePeersEnv,
   parseIntervalMs,
   parseOptionalInt,
-  resolvePin,
   sleep,
   stablePeerId,
   userHome,
@@ -509,10 +509,13 @@ async function bringUpBroker(): Promise<void> {
     }
   })();
 
-  const pinPromise = process.env.CLAUDE_PEER_ID ? Promise.resolve(undefined) : resolvePin().catch(() => undefined);
+  // Preserve concurrent lookup for Claude. Check a managed no-session launch
+  // immediately before registration, after the optional summary wait.
+  const lookupPin = () => resolveServerPin(publisher).catch(() => undefined);
+  const pinPromise = process.env.CLAUDE_CODE_SESSION_ID ? lookupPin() : undefined;
   await Promise.race([summaryPromise, sleep(3000)]);
 
-  const pin = await pinPromise;
+  const pin = await (pinPromise ?? lookupPin());
   if (pin) {
     rt.state.requestedId = pin.id;
     if (pin.nickname) rt.state.nickname = pin.nickname;
