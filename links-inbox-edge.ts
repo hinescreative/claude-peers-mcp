@@ -13,8 +13,17 @@ const log = (s: string) => console.log(`[${stamp()}] [links-inbox] ${s}`);
 const BELL_EVERY = 300_000;
 const PATH_HOOK = /^\/api\/hooks\/[A-Za-z0-9_.%-]+\/[A-Za-z0-9_.%-]+$/;
 const RELAY_HOOK = /^https:\/\/relay\.t3\.codes\/v1\/hooks\/[A-Za-z0-9_.%:-]+(?:\/[A-Za-z0-9_.%:-]+)+$/;
+const HOOK_TAIL = /^\/api\/hooks\/[A-Za-z0-9_.%:-]+(?:\/[A-Za-z0-9_.%:-]+)+$/;
 
-// Path hooks reuse the Butler ringer. Absolute relay hooks are the current T3 webhook shape.
+// A direct T3 server hook is allowed only for the one origin named in the edge env
+// (LINKS_INBOX_HOOK_ORIGIN, e.g. https://<host>.<tailnet>.ts.net:8448). No fleet host lives in source.
+export function allowedHook(hook: string, origin = process.env.LINKS_INBOX_HOOK_ORIGIN): boolean {
+  if (RELAY_HOOK.test(hook)) return true;
+  if (!origin || !/^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(origin)) return false;
+  return hook.startsWith(origin + "/") && HOOK_TAIL.test(hook.slice(origin.length));
+}
+
+// Path hooks reuse the Butler ringer. Absolute hooks are the T3 relay or the configured T3 server origin.
 export async function ringLinksDoorbell(mail: Mailbox, state: string, now = Date.now(), post = fetch, report = log) {
   if (!mail.unread().length) return;
   if (now - Number(mail.get("bell.last_attempt") ?? 0) < BELL_EVERY) return;
@@ -31,7 +40,7 @@ export async function ringLinksDoorbell(mail: Mailbox, state: string, now = Date
     return;
   }
   if (PATH_HOOK.test(hook)) return ringDoorbell(mail, state, now, post, report);
-  if (!RELAY_HOOK.test(hook)) {
+  if (!allowedHook(hook)) {
     if (now - Number(mail.get("bell.last_missing") ?? 0) >= BELL_EVERY) {
       report("invalid doorbell target");
       mail.set("bell.last_missing", String(now));

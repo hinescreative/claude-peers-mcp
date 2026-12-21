@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { PEER_ID as BUTLER_PEER_ID, Mailbox, ringDoorbell } from "./butler-inbox-edge";
-import { PEER_ID, requireEnv, ringLinksDoorbell, storeClaimed } from "./links-inbox-edge";
+import { PEER_ID, allowedHook, requireEnv, ringLinksDoorbell, storeClaimed } from "./links-inbox-edge";
 
 test("links identity stays separate from the butler inbox", () => {
   expect(PEER_ID).toBe("links-inbox");
@@ -38,7 +38,7 @@ test("storeClaimed keeps the row when ack fails or is short, then dedupes the re
     });
     expect(n).toBe(1);
     expect(calls).toBe(1);
-    expect(mail.unread().map((m) => m.text)).toEqual([messages[0].text]);
+    expect(mail.unread().map((m) => m.text)).toEqual([messages[0]!.text]);
     mail.db.close();
   } finally { rmSync(dir, { recursive: true }); }
 });
@@ -81,10 +81,45 @@ test("doorbell refuses a group-readable hook file and does not post", async () =
     writeFileSync(join(dir, "doorbell"), "/api/hooks/test-id/test-token", { mode: 0o644 });
     let calls = 0;
     const logs: string[] = [];
-    const post = (async () => { calls++; return new Response("", { status: 202 }); }) as typeof fetch;
+    const post = (async () => { calls++; return new Response("", { status: 202 }); }) as unknown as typeof fetch;
     await ringDoorbell(mail, dir, 1_800_000, post, (s) => logs.push(s));
     expect(calls).toBe(0);
     expect(logs).toEqual(["doorbell file unavailable or not mode 600"]);
     mail.db.close();
   } finally { rmSync(dir, { recursive: true }); }
+});
+
+test("direct T3 server hooks pass only for the configured origin", () => {
+  const origin = "https://box.tailnet-test.ts.net:8448";
+  const hook = origin + "/api/hooks/test-id/scheduled-task%3Aabc/test-token";
+  expect(allowedHook(hook, origin)).toBe(true);
+  expect(allowedHook(hook, "")).toBe(false);
+  expect(allowedHook(hook, "https://other.tailnet-test.ts.net:8448")).toBe(false);
+  expect(allowedHook("https://box.tailnet-test.ts.net:8448.evil.example/api/hooks/a/b", origin)).toBe(false);
+  expect(allowedHook(origin + "/api/other/a/b", origin)).toBe(false);
+  expect(allowedHook(origin + "/api/hooks/a/b", "http://box.tailnet-test.ts.net:8448")).toBe(false);
+  expect(allowedHook("https://relay.t3.codes/v1/hooks/test-id/test-token", "")).toBe(true);
+  expect(allowedHook("https://evil.example/v1/hooks/test-id/test-token", origin)).toBe(false);
+});
+
+test("configured origin hook rings once and never logs the hook", async () => {
+  const dir = mkdtempSync(join(import.meta.dir, ".links-origin-"));
+  const prior = process.env.LINKS_INBOX_HOOK_ORIGIN;
+  process.env.LINKS_INBOX_HOOK_ORIGIN = "https://box.tailnet-test.ts.net:8448";
+  try {
+    const mail = new Mailbox(join(dir, "mail.sqlite"));
+    mail.save([{ id: 3, kind: "notification", text: "private" }]);
+    const hook = "https://box.tailnet-test.ts.net:8448/api/hooks/test-id/test-token";
+    writeFileSync(join(dir, "doorbell"), hook + "\n", { mode: 0o600 });
+    const logs: string[] = [];
+    let calls = 0;
+    const post = (async (url: any) => { calls++; expect(String(url)).toBe(hook); return new Response("", { status: 202 }); }) as unknown as typeof fetch;
+    await ringLinksDoorbell(mail, dir, 9_000_000, post, (s) => logs.push(s));
+    expect(calls).toBe(1);
+    expect(logs).toEqual(["doorbell rang (202)"]);
+    mail.db.close();
+  } finally {
+    if (prior === undefined) delete process.env.LINKS_INBOX_HOOK_ORIGIN; else process.env.LINKS_INBOX_HOOK_ORIGIN = prior;
+    rmSync(dir, { recursive: true });
+  }
 });
