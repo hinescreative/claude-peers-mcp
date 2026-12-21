@@ -280,7 +280,7 @@ export function readPins(path: string): Record<string, unknown> {
   }
 }
 
-function toPin(key: string, value: unknown): Pin | undefined {
+export function toPin(key: string, value: unknown): Pin | undefined {
   if (typeof value === "string") return PIN_ID_RE.test(value) ? { id: value, key } : undefined;
   if (value && typeof value === "object") {
     const { id, nickname } = value as { id?: unknown; nickname?: unknown };
