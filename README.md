@@ -4,6 +4,8 @@ _Originally created by [louislva](https://github.com/louislva/claude-peers-mcp).
 
 Fleet-wide peer discovery and messaging for Claude Code.
 
+[T3 reply tracking](docs/t3-receipts.md) follows native T3 sends and waits. Open **T3 Replies** in Mission Control to see available answers and failed runs. The observer never dispatches a message.
+
 Run Claude Code across multiple machines? `claude-peers` lets every instance find and talk to every other instance — across terminals, projects, and machines. Messages arrive instantly via [MCP channels](https://modelcontextprotocol.io).
 
 ```
@@ -114,9 +116,27 @@ Start Claude Code normally. The MCP server connects to the broker automatically.
 | Tool | Description |
 |------|-------------|
 | `list_peers` | Discover other instances. Scopes: `fleet` (all machines), `machine` (same host), `directory` (same cwd), `repo` (same git root) |
-| `send_message` | Send a message to another instance by peer ID. Arrives instantly via channel push |
+| `send_message` | Send a message to another instance by peer ID or unique nickname (`assistant` / `@assistant`). Arrives instantly via channel push or long-poll |
+| `broadcast` | Fan out a message to all matching peers in a scope (`fleet`, `machine`, `directory`, `repo`), optionally filtered by `runtime` or `active_only` |
+| `wait_for_reply` | Block until a peer replies to a given `message_id` (or until `timeout_ms` expires) |
+| `get_thread` | Retrieve the full chronological conversation thread containing a `message_id` |
 | `set_summary` | Set a 1-2 sentence summary of current work, visible to other peers |
-| `check_messages` | Manually check for messages (fallback when channels aren't enabled) |
+| `set_state` | Set or clear peer `blocked_on` state (e.g. awaiting review or CI) |
+| `check_messages` | Manually check/claim unread messages from the inbox |
+| `ack_message` | Explicitly acknowledge a claimed message by `message_id` |
+| `message_status` | Check delivery state (`queued`, `claimed`, `delivered`, `dead_lettered`) of a sent message |
+| `subscribe_channel` | Subscribe this peer to a topic pub/sub `#channel` (e.g. `deploy`, `alerts`, `ci`) |
+| `unsubscribe_channel` | Unsubscribe this peer from a topic `#channel` |
+| `publish_channel` | Publish a message to all active subscribers of a topic `#channel` |
+| `list_channels` | List active topic channels, subscribers, and message counts |
+| `blackboard_set` | Write an **ephemeral** coordination key/signal or short TTL mutex (`if_absent=true` + `ttl_seconds`) to the Fleet Blackboard |
+| `blackboard_get` / `blackboard_list` / `blackboard_delete` | Read, list by prefix, or release ephemeral Fleet Blackboard entries |
+
+> **Architecture boundaries (v0.5.0):**
+> - **Ephemeral Blackboard only:** The Fleet Blackboard KV store is strictly for short-lived coordination signals, handoff pointers, and brief TTL mutexes — never persistent memory (use Git / `tsearch` for durable memory).
+> - **Git worktrees + PRs first:** When multiple agents work in the same repository, use git worktrees + PRs as the primary concurrency model rather than heavy manual repo locking.
+> - **Peers Mission Control (`dashboard-server.ts`):** Standalone real-time SSE operator console (live constellation + SVG traffic arcs, Comms & Threads, Channels & Blackboard, Ops sparklines, Broadcast, DLQ, Peer Inspector, `Ctrl+K` Command Palette), kept separate from T3 Mission Control.
+> - **CLI v0.5 commands (`--json` supported):** `bun cli.ts stream`, `channels`, `publish <channel> <msg>`, `kv <list|get|set|del>`.
 
 ## Codex peer
 
@@ -245,6 +265,8 @@ This separate acknowledgment history retains the most recent 4,096 IDs per
 session; ack does not clear reminder timestamps. Both histories reset on MCP
 restart. Writes already handed to a transport before ack cannot be retracted.
 
+**A live seat reads mail only between turns.** The session server writes each claimed message into the host session's inbox (`postToHostInbox` in `server.ts`, posted as a cross-session user message) and does not post it again for five minutes (`PUSH_REMINDER_MS`). Claude Code queues an injected message until the running turn ends, so a seat that holds one long turn, for example waiting on a background agent for twenty minutes, sees nothing until that turn finishes, even though the broker and the server delivered within a second. Measured on 2026-11-06: mail at 2:14 AM reached an idle seat on the first attempt; mail at 2:26 AM reached the same seat at 2:40 AM, when its turn ended (card 752). The remedy is on the seat's side: do not hold a turn waiting; hand the wait to a visible delegate or a scheduled task and end the turn.
+
 ## Running as a service
 
 ### systemd (Linux)
@@ -360,3 +382,14 @@ chmod +x "$hooks/pre-commit"
 ## Credits
 
 Forked from [louislva/claude-peers-mcp](https://github.com/louislva/claude-peers-mcp). Original: single-machine peer discovery via localhost broker. This fork adds fleet-wide federation, token authentication, machine-aware peer tracking, and cross-machine message routing.
+
+## House conventions (Hines fleet)
+
+Moved here from `~/AGENTS.md` on the one-page switch (card 1461); also in `~/hines/setup/runbooks/links-and-comms.md`.
+
+- Every deliberate seat has an identity on the broker at theoldone:7899 (dashboard http://100.108.57.10:8799).
+- A seat that can run the `claude-peers` MCP registers itself: Claude is `mac-<project>-no-tty` (plus an instance suffix when two share a folder), Grok is `mac-<project>-grok`, Kimi is `mac-<project>-kimi`, Codex via codex-server.
+- A seat that cannot run the MCP (Cursor, a bot in someone else's cloud, a script) gets a hosted edge on theoldone, like the four Grok edges: the edge holds the id, inbox and heartbeat; the seat reaches it over HTTP. Do not build a new transport or registry for a new seat; add an edge.
+- Inside T3, thread-to-thread talk uses T3 thread send (it carries provenance); peers is for anything outside T3 or on another machine.
+- Lifecycle: `check_messages`, reply with `send_message` (kind=reply, reply_to_id), confirm with `ack_message`. Doorbell file `~/.claude-peers/doorbell/<peer-id>.log` (monitor `^PEER `). `peers send --from <your-id>` from a shell; the bare `cli` sender cannot receive replies.
+- Grok Bots: any seat on peers can hand work straight to Wes's Grok Bots through `grok_bot_peers`, sent as `kind=request` (`~/hines/assistant-claude/projects/grok-bots/FOR-LEADS.md`).

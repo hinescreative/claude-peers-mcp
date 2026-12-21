@@ -9,7 +9,7 @@ test("a broker wake uses one command id and the fixed line", () => {
   expect(wakeCommandId(7)).toBe(wakeCommandId(7));
   expect(wakeCommandId(7)).not.toBe(wakeCommandId(8));
   expect(wakeCommandId(7)[14]).toBe("5");
-  const planned = planWake({
+  const planned = planWake({kind:"request",
     routes: { "mac-shaw": { threadId: THREAD } },
     to_id: "mac-shaw",
     message_id: 7,
@@ -30,7 +30,7 @@ test("a worktree match is one live non-fork thread, and a route file wins", () =
     { id: THREAD, worktreePath: WORKTREE, archivedAt: null },
     { id: "mcp:33333333-3333-4333-8333-333333333333", worktreePath: WORKTREE, archivedAt: null },
   ], WORKTREE)).toBeNull();
-  const routed = planWake({
+  const routed = planWake({kind:"request",
     routes: { "codex-seat": { threadId: "mcp:44444444-4444-4444-8444-444444444444" } },
     to_id: "codex-seat",
     message_id: 1,
@@ -38,10 +38,17 @@ test("a worktree match is one live non-fork thread, and a route file wins", () =
     threads,
   });
   expect(routed.threadId).toBe("mcp:44444444-4444-4444-8444-444444444444");
-  const matched = planWake({ routes: {}, to_id: "codex-seat", message_id: 1, cwd: WORKTREE, threads });
+  const matched = planWake({ kind:"request",routes: {}, to_id: "codex-seat", message_id: 1, cwd: WORKTREE, threads });
   expect(matched.threadId).toBe(THREAD);
-  const missing = planWake({ routes: {}, to_id: "codex-seat", message_id: 1, cwd: "/tmp/nope", threads });
+  const missing = planWake({ kind:"request",routes: {}, to_id: "codex-seat", message_id: 1, cwd: "/tmp/nope", threads });
   expect(missing.error).toBe("no-route");
+});
+
+test("direct work needs explicit intent and a named destination",()=>{
+  const input={routes:{},to_id:"codex-seat",message:"hello",cwd:WORKTREE,threads:[{id:THREAD,worktreePath:WORKTREE}]};
+  expect(planWake(input).error).toContain("only requests");
+  expect(planWake({...input,kind:"request"}).error).toContain("no wake route");
+  expect(planWake({...input,kind:"request",routes:{"codex-seat":{threadId:THREAD}}}).threadId).toBe(THREAD);
 });
 
 test("the parent-death predicate notices a new parent and ignores pid 1", () => {
@@ -52,14 +59,16 @@ test("the parent-death predicate notices a new parent and ignores pid 1", () => 
   expect(died(10, 11)).toBe(true);
   expect(died(10, 10)).toBe(false);
   expect(died(1, 50)).toBe(false);
-  const source = readFileSync(new URL("./codex-server.ts", import.meta.url), "utf8");
-  expect(source).toContain("return Number.isInteger(currentParent) && currentParent !== START_PARENT_PID;");
+  const source = readFileSync(new URL("./shared/core.ts", import.meta.url), "utf8");
+  expect(source).toContain("Number.isInteger(currentParentPid) && currentParentPid > 0 && currentParentPid !== startParentPid");
 });
 
 test("an explicit route may name the Assistant fork", () => {
   const fork = "mcp:3e3e7dbd-4ab2-454b-8ae2-cebf0a87193c:fork";
   const routes = loadRoutes(JSON.stringify({ routes: { "mac-assistant-claude-no-tty": { threadId: fork } } }));
-  expect(routes["mac-assistant-claude-no-tty"].threadId).toBe(fork);
+  expect(routes["mac-assistant-claude-no-tty"]?.threadId).toBe(fork);
+  const launched = "mcp:launch:" + "a".repeat(64);
+  expect(loadRoutes(JSON.stringify({lead:{threadId:launched}})).lead?.threadId).toBe(launched);
 });
 
 const probe = Bun.serve({ port: 0, fetch() { return new Response(""); } });
@@ -86,13 +95,30 @@ const edge = Bun.serve({
 });
 let proc: ReturnType<typeof Bun.spawn> | null = null;
 
+// Mark an id as one the broker has seen, in whichever database a test's broker uses (see post()).
+async function seen(dbPath: string, id: string) {
+  const { Database } = await import("bun:sqlite");
+  const db = new Database(dbPath);
+  db.run("INSERT OR IGNORE INTO peer_ids_seen (id, first_seen) VALUES (?, ?)", [id, new Date().toISOString()]);
+  db.close();
+}
+
 async function post(path: string, body: Record<string, unknown>) {
+  // These tests model seats that registered once and are now gone. Since 2026-11-06 the broker refuses a
+  // name it has never seen, so mark a valid recipient id as seen first; "bad id" stays unseen on purpose.
+  if (path === "/send-message" && typeof body.to_id === "string" && /^[a-zA-Z0-9_-]{3,64}$/.test(body.to_id)) {
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(DB);
+    db.run("PRAGMA busy_timeout=2500");
+    db.run("INSERT OR IGNORE INTO peer_ids_seen (id, first_seen) VALUES (?, ?)", [body.to_id, new Date().toISOString()]);
+    db.close();
+  }
   const res = await fetch(BASE + path, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
     body: JSON.stringify(body),
   });
-  return { status: res.status, json: await res.json() };
+  return { status: res.status, json: await res.json() as Record<string, any> };
 }
 
 function seat(id: string, extra: Record<string, unknown> = {}) {
@@ -137,6 +163,19 @@ test("a live seat with a socket is not forwarded", async () => {
   expect(wakes.length).toBe(before);
 });
 
+test("a notification or reply stays in mail without waking a sleeping thread", async () => {
+  const ask = await post("/send-message", { from_id:"sleepy-lead", to_id:"mac-live", text:"check", kind:"request" });
+  const before = wakes.length;
+  for (const body of [{kind:"notification"}, {kind:"reply",reply_to_id:ask.json.message_id}]) {
+    const sent = await post("/send-message", {from_id:"mac-live",to_id:"sleepy-lead", text:"done", ...body});
+    expect(sent.json.ok).toBe(true);
+    expect(sent.json.wake).toBeUndefined();
+    expect(planWake({routes:{},to_id:"sleepy-lead",message_id:123,kind:body.kind}).error).toContain("only requests");
+  }
+  expect(wakes.length).toBe(before);
+  expect((await post("/poll-messages", {id:"sleepy-lead"})).json.messages).toHaveLength(2);
+});
+
 test("a missing seat is forwarded", async () => {
   const before = wakes.length;
   const sent = await post("/send-message", { from_id: "mac-sender", to_id: "missing-seat", text: "where" });
@@ -166,7 +205,7 @@ test("a poll-only seat is forwarded", async () => {
   expect(wakes.length).toBe(before + 1);
 });
 
-test("a valid unknown id is forwarded to the edge", async () => {
+test("a once-seen id that is gone is forwarded to the edge", async () => {
   const before = wakes.length;
   const sent = await post("/send-message", { from_id: "mac-sender", to_id: "no-such-seat", text: "where" });
   expect(sent.json.ok).toBe(true);
@@ -175,11 +214,11 @@ test("a valid unknown id is forwarded to the edge", async () => {
   expect(wakes.at(-1).to_id).toBe("no-such-seat");
 });
 
-test("an invalid id is stored and not forwarded", async () => {
+test("an invalid id is refused and not forwarded", async () => {
   const before = wakes.length;
   const sent = await post("/send-message", { from_id: "mac-sender", to_id: "bad id", text: "nope" });
-  expect(sent.json.ok).toBe(true);
-  expect(sent.json.wake).toBe("no-route");
+  expect(sent.status).toBe(404);
+  expect(sent.json.error).toContain("no peer named");
   expect(wakes.length).toBe(before);
 });
 
@@ -243,6 +282,7 @@ test("a dead local pid with a fresh heartbeat is forwarded, using the saved cwd"
 test("codex-direct ask prints the wake line and does not wait after no-route", async () => {
   edgeMode = "no-route";
   const started = Date.now();
+  await seen(DB, "ask-target");
   const child = Bun.spawn(["bun", "codex-direct.ts", "ask", "ask-target", "hello", "--seconds", "30"], {
     cwd: import.meta.dir,
     env: {
@@ -294,12 +334,13 @@ test("an unset lead-wake url is unconfigured and does not call the edge", async 
     });
     expect(reg.ok).toBe(true);
     const before = wakes.length;
+    await seen(db, "off-target");
     const res = await fetch(`http://127.0.0.1:${port}/send-message`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
       body: JSON.stringify({ from_id: "off-sender", to_id: "off-target", text: "z" }),
     });
-    const json = await res.json();
+    const json = await res.json() as Record<string, any>;
     expect(json.ok).toBe(true);
     expect(json.wake).toBe("unconfigured");
     expect(wakes.length).toBe(before);
@@ -440,12 +481,13 @@ test("the outbound bearer is the first tokens-file line when the env token is un
     });
     expect(reg.ok).toBe(true);
     const before = wakes.length;
+    await seen(`/tmp/claude-peers-wake-token-${process.pid}.db`, "token-target");
     const res = await fetch(`http://127.0.0.1:${port}/send-message`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer file-token" },
       body: JSON.stringify({ from_id: "token-sender", to_id: "token-target", text: "tok" }),
     });
-    const json = await res.json();
+    const json = await res.json() as Record<string, any>;
     expect(json.wake).toBe("sent");
     expect(wakeAuth[before]).toBe("Bearer file-token");
   } finally {
@@ -558,6 +600,13 @@ test("a request to lead-wake comes back as a reply the sender can read", async (
   });
   try {
     expect(await waitRuntime("lead-wake")).toBe("hosted");
+    const probeWake = (body:object)=>fetch("http://127.0.0.1:18811/wake",{
+      method:"POST",headers:{Authorization:"Bearer test-token","Content-Type":"application/json"},
+      body:JSON.stringify(body),
+    });
+    expect((await probeWake({to_id:"target",message:"no intent"})).status).toBe(400);
+    expect((await probeWake({to_id:"target",message:"direct",kind:"request",client_message_id:"test-1"})).status).toBe(403);
+    expect((await probeWake({to_id:"target",message_id:1,kind:"request"})).status).toBe(401);
     const before = wakes.length;
     const sent = await post("/send-message", {
       from_id: "mac-sender", to_id: "lead-wake", text: "to: nobody-home\nhello there",

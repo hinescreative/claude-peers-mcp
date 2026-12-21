@@ -1,26 +1,31 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
+const ROOT_DIR = resolve(import.meta.dir);
 const cleanups: Array<() => Promise<void>> = [];
 
 async function startBroker(env: Record<string, string> = {}, contents?: string) {
-  const dir = mkdtempSync(`${import.meta.dir}/.auth-test-`);
-  const file = `${dir}/tokens`;
+  const dir = mkdtempSync(join(tmpdir(), "claude-peers-auth-"));
+  const file = join(dir, "tokens");
   if (contents !== undefined) writeFileSync(file, contents, { mode: 0o600 });
   const probe = Bun.serve({ port: 0, fetch: () => new Response("") });
   const port = probe.port;
   probe.stop(true);
   let logs = "";
   const proc = Bun.spawn(["bun", "broker.ts"], {
-    cwd: import.meta.dir,
+    cwd: ROOT_DIR,
     env: {
       ...process.env,
       CLAUDE_CODE_MESSAGING_SOCKET: "",
       CLAUDE_CODE_MESSAGING_TOKEN: "",
       CLAUDE_PEERS_PORT: String(port),
-      CLAUDE_PEERS_DB: `${dir}/broker.db`,
+      CLAUDE_PEERS_DB: join(dir, "broker.db"),
       CLAUDE_PEERS_TOKEN: "",
       CLAUDE_PEERS_TOKENS: "",
+      CLAUDE_PEERS_ADMIN_TOKEN: "",
+      CLAUDE_PEERS_ADMIN_TOKENS: "",
       CLAUDE_PEERS_TOKENS_FILE: contents === undefined ? "" : file,
       CLAUDE_PEERS_REQUIRE_AUTH: "",
       ...env,
@@ -42,12 +47,21 @@ async function startBroker(env: Record<string, string> = {}, contents?: string) 
         body: "{}",
       });
     },
+    async triggerReload() {
+      if (process.platform === "win32") {
+        await Bun.sleep(60);
+        await fixture.post();
+      } else {
+        proc.kill("SIGHUP");
+        await Bun.sleep(50);
+      }
+    },
   };
   cleanups.push(async () => {
     proc.kill();
     await proc.exited;
     await pump;
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   for (let i = 0; i < 80; i++) {
     try {
@@ -85,10 +99,18 @@ test("legacy env, comma/newline list, and file tokens form a deduplicated union"
 });
 
 test("SIGHUP reload adds and removes file tokens while keeping env tokens", async () => {
-  const f = await startBroker({ CLAUDE_PEERS_TOKEN: "fake-env" }, "fake-old\n");
+  const f = await startBroker(
+    {
+      CLAUDE_PEERS_TOKEN: "fake-env",
+      ...(process.platform === "win32" ? { CLAUDE_PEERS_TOKEN_FILE_CHECK_MS: "40" } : {}),
+    },
+    "fake-old\n",
+  );
   expect((await f.post("fake-old")).status).toBe(200);
   writeFileSync(f.file, "fake-added\n");
-  f.proc.kill("SIGHUP");
+  const bumped = new Date(Date.now() + 2000);
+  utimesSync(f.file, bumped, bumped);
+  await f.triggerReload();
   for (let i = 0; i < 80 && (await f.post("fake-added")).status !== 200; i++) {
     await Bun.sleep(25);
   }
@@ -101,6 +123,8 @@ test("request mtime check reloads the file after at most ten seconds", async () 
   const f = await startBroker({}, "fake-old\n");
   expect((await f.post("fake-old")).status).toBe(200);
   writeFileSync(f.file, "fake-added\n");
+  const bumped = new Date(Date.now() + 2000);
+  utimesSync(f.file, bumped, bumped);
   // The first request just checked the file; subsequent requests are throttled.
   expect((await f.post("fake-added")).status).toBe(401);
   await Bun.sleep(10_050);
@@ -109,10 +133,12 @@ test("request mtime check reloads the file after at most ten seconds", async () 
 }, 15_000);
 
 test("failed reload retains the last accepted set without logging secrets", async () => {
-  const f = await startBroker({}, "fake-retained\n");
+  const f = await startBroker(
+    process.platform === "win32" ? { CLAUDE_PEERS_TOKEN_FILE_CHECK_MS: "40" } : {},
+    "fake-retained\n",
+  );
   rmSync(f.file);
-  f.proc.kill("SIGHUP");
-  await Bun.sleep(50);
+  await f.triggerReload();
   expect((await f.post("fake-retained")).status).toBe(200);
   expect((await f.post("fake-unknown")).status).toBe(401);
   expect(f.logs()).toContain("token file reload failed");
@@ -120,10 +146,14 @@ test("failed reload retains the last accepted set without logging secrets", asyn
 });
 
 test("empty file reload revokes all file tokens without opening the broker", async () => {
-  const f = await startBroker({}, "fake-revoke\n");
+  const f = await startBroker(
+    process.platform === "win32" ? { CLAUDE_PEERS_TOKEN_FILE_CHECK_MS: "40" } : {},
+    "fake-revoke\n",
+  );
   writeFileSync(f.file, "\n");
-  f.proc.kill("SIGHUP");
-  await Bun.sleep(50);
+  const bumped = new Date(Date.now() + 2000);
+  utimesSync(f.file, bumped, bumped);
+  await f.triggerReload();
   expect((await f.post("fake-revoke")).status).toBe(401);
   expect((await f.post()).status).toBe(401);
   expect(f.logs()).toContain("accepted tokens: 0");
